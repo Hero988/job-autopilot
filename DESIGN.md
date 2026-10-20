@@ -14,7 +14,7 @@ Why job-autopilot is built the way it is. Not read by campaigns.
 - **IMAP/SMTP with an app password, not a connector.** It works in every harness. It can do all the
   management the owner wants (labels, archive, trash, drafts, send) and it shows codes that
   connectors hide. Special folders are found by flag, because UK accounts use `[Google Mail]/`.
-- **Aliases.** Gmail plus-addressing: `candidate+<site>@gmail.com` reaches the same inbox, keeps
+- **Aliases.** Gmail plus-addressing: `you+<site>@gmail.com` reaches the same inbox, keeps
   each site's mail separate, and shows which site leaked an address. If a site rejects `+`, the
   agent uses the plain address.
 - **Owner asks use the harness's own chat** (the owner's choice), not a separate tool. Built-in
