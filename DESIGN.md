@@ -23,7 +23,7 @@ Why job-autopilot is built the way it is. Not read by campaigns.
   agent uses the plain address.
 - **Owner asks use the harness's own chat** (the owner's choice), not a separate tool. Built-in
   question tools that pause the run are avoided: a plain chat message keeps the agent working.
-  Open questions are listed in `STATE.md`. An optional ntfy ping tells the owner to look.
+  Open questions are listed in `OWNER.md`. An optional ntfy ping tells the owner to look.
 - **Replies are guarded twice:** in the method, and in `mail.py`, where `reply` needs `--approved`
   with the owner's words and `send` refuses `Re:` subjects.
 - **Size caps:** the method is under 1,400 words, the goal block under 2,000 characters, and each
