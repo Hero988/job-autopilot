@@ -1,91 +1,128 @@
 # job-autopilot
 
-An AI agent that runs your job search until you get an offer. You give it three things: the job you
-want, a similar job (a link, or "find it in my email"), and your CV. It then:
+Give your agent a CV and describe the jobs you want. It finds openings, checks the full advert,
+rewrites the CV for each suitable vacancy, applies through one local browser or an advertised
+application address, tracks proof and manages your job mailbox until you receive an offer.
 
-- **finds** matching jobs every day (public job APIs, job boards, company career sites, job-alert emails);
-- **applies** in one local Chrome, creating site accounts with alias addresses (`you+site@gmail.com`)
-  and unique passwords, and filling forms truthfully from your CV and profile;
-- **tracks** every application (`applications.csv`) and proves each one (success page or acknowledgement);
-- **manages your mailbox** with a Gmail app password, or through the Gmail API if app passwords aren't
-  available: labels, archives, trashes junk,
-  reads codes, spots interviews, rejections and bounces. It never replies without your approval;
-- **asks you** in your agent's chat only for what only you can do (an unknown fact, a CAPTCHA, an SMS
-  code, approval of a reply), in batches, and keeps working while it waits. CAPTCHAs are collected
-  and offered as one session;
-- **keeps your to-do list** in `OWNER.md`, one line per item. Interviews, assessments and video
-  stages each get a step-by-step `next-steps/` file;
-- **lets you into its browser from any computer**: `browser.py share` prints a temporary https link
-  (noVNC over a Cloudflare tunnel) for CAPTCHAs and sign-ins;
-- **stops only when an email offers you a job**, and tells you at once.
+**[Copy the start prompt](GOAL.md)** into a shell-capable agent in a fresh, private folder.
+Attach your CV and change the example job line. A reference vacancy and history are optional.
+The prompt authorizes real applications and standard application terms. Edit those permissions
+if you want narrower limits.
 
-It works in any agent harness that can run shell commands and reads `AGENTS.md` (Codex, Cursor,
-OpenCode, Copilot CLI, T3 Code), and in Claude Code through `CLAUDE.md` → `@AGENTS.md`.
+## How it works
 
-## Start
-1. **Once per machine, connect the mailbox** (in any folder that has the repo at `.autopilot/`; the
-   agent asks you if you skip this). Pick one:
-   - **App password:** turn on 2-Step Verification, create a Google App password (Google Account →
-     Security → App passwords), then run `bash .autopilot/scripts/setup.sh mail`.
-   - **No App passwords on your account** ("not available for your account")? Use the Gmail API
-     (free): create a "Desktop app" OAuth client in Google Cloud Console once (about 10 minutes), then
-     run `bash .autopilot/scripts/setup.sh google`. Steps: [`guides/gmail-api.md`](guides/gmail-api.md).
-   Either way the credentials are stored only in `~/.config/job-autopilot/mail.env` (mode 600).
-2. **Each search:** make an empty folder, open your agent there, and paste the block in
-   [`GOAL.md`](GOAL.md) with your three lines filled in. The agent clones this repo into `.autopilot/`,
-   runs `setup.sh`, and takes it from there.
+The agent understands your preferences, reads the advert, writes the CV and operates the site.
+Local Python commands handle repeatable work and keep state across sessions. You need a running
+agent with permission to access the campaign files, network and local browser. The scripts alone
+do not provide a language model. Your agent provider may process personal information and
+charge for usage.
 
-**Answering the agent:** reply in the chat; your harness may let you message it while it works. The
-first run asks one batch of questions (title, declarations, equipment, tools, whether it may tick
-sites' standard terms, and whether it may retitle your CV for each role). Answer them all and it
-rarely needs you again. For CAPTCHAs, open the link it sends (from any computer), work through the
-list, and reply "done". Ask "what do I need to do?" at any time to get `OWNER.md`. Optional:
-- put an [ntfy](https://ntfy.sh) topic in `~/.config/job-autopilot/ntfy-topic` and subscribe to it on your
-  phone for a ping whenever it needs you;
-- add free [Reed](https://www.reed.co.uk/developers) or [Adzuna](https://developer.adzuna.com) API
-  keys to `~/.config/job-autopilot/jobs.env` (`REED_API_KEY=...`) for more job sources.
+- **Discovery** ranks leads from public feeds, employer boards and saved alerts. You can describe
+  any field, work pattern or location. Source coverage varies. The agent checks pay, location,
+  eligibility and required qualifications before it queues a vacancy.
+- **Tailoring** creates a fresh PDF and Word CV with evidence for each rewritten claim. The
+  original stays intact. The renderer checks citations, figures, contact fields and exported
+  text. The agent must check the meaning of the claims. It also writes application answers
+  and cover letters.
+- **Applications** use the employer's permitted route, guest access or site accounts with unique
+  passwords and email aliases. Workers share a persistent Chrome profile and use separate tabs.
+  Each takes a job through proof of submission. Conflicting claims and uploads of another
+  job's generated CV are blocked.
+- **Human input** stays in one list in `OWNER.md`. A missing detail holds just the affected jobs.
+  One answer releases every linked job once all its questions are resolved. The agent keeps
+  working on other jobs. A short-lived browser link lets you complete checks from another PC.
+- **Mail** includes acknowledgements, interview requests, assessments, rejections, bounces,
+  offers and cleanup. Replies require approval of the exact draft and recipient. Interviews,
+  scored assessments, identity checks and offers stay with you. The agent never accepts an offer.
+- **Recovery** keeps an uncertain submission out of the queue even after a crash. Workers check
+  the portal and mailbox for proof. An offer recorded in the tracker blocks new submissions
+  before the lead updates the summary. An action already sent to a site cannot be recalled.
 
-## What's here
-| Path | What |
-|---|---|
-| `templates/campaign/AGENTS.md` | **The method**: boundaries, first run, the loop, owner asks, the offer stop, resume. Copied into each campaign. |
-| `GOAL.md` | The prompt to paste. |
-| `guides/` | `search.md` (finding jobs), `applying.md` (forms, accounts, ATS tips), `email.md` (mailbox rules), `browser.md` (the shared Chrome and the remote link), `gmail-api.md` (connecting Gmail without an app password). |
-| `templates/campaign/` | Campaign files: `STATE.md`, `OWNER.md` (your to-do list), `JOURNAL.md`, `TARGET.md`, `PROFILE.md`, `applications.csv`. |
-| `scripts/browser.py` | One local Chrome (Xvfb + CDP) shared by the agent and its helpers in parallel; survives crashes and restores tabs; `share` gives the remote link. |
-| `scripts/mail.py` | Full mailbox management: sweep, search, show, codes, attachments, labels, archive, trash, send (new mail only), guarded reply, drafts, bounces. IMAP/SMTP with an app password, or the Gmail API with OAuth (`mail.py auth`). |
-| `scripts/jobs.py` | Searches public job APIs and company ATS boards (Greenhouse, Lever, Ashby…) with seniority and paging filters, reads full adverts (`show URL`), and hides jobs already tracked. |
-| `scripts/track.py` | The application tracker (locked, so helpers can run in parallel; `waiting` lists what is blocked on you; `stats` shows skip reasons and sources) and site accounts with generated passwords. |
-| `scripts/setup.sh` | Machine and folder setup (safe to re-run). `setup.sh mail` stores an app password; `setup.sh google` walks you through the Gmail API sign-in. |
-| `DESIGN.md` | Why it is built this way: lessons from the first full run, the earlier ChatGPT run and the bug-bounty playbook. |
+## Set up once
 
-## Requirements
-- Linux with `python3` (3.8+), `git`, Google Chrome or Chromium, `Xvfb`, `x11vnc`, `pdftotext`.
-- `setup.sh` installs the rest where it can: Playwright, BeautifulSoup and PyMuPDF (for retitling the
-  CV; AGPL) in `.venv`, plus websockify, noVNC and cloudflared.
-- **Machine-local, never in git:**
-  - `~/.config/job-autopilot/mail.env`: mailbox address, and the app password or Gmail API sign-in (refresh token);
-  - `~/.config/job-autopilot/PROFILE.md`: your facts and standing answers, carried between campaigns;
-  - `~/.config/job-autopilot/jobs.env`: optional job-board API keys;
-  - `~/.local/state/job-autopilot/`: the Chrome profile, which holds the site logins;
-  - each campaign's `secrets/accounts.json`: site passwords.
+Use Linux with Python 3.10 or later, venv, Git, system Chrome or Chromium and Xvfb. Remote
+handoff uses x11vnc, noVNC, websockify, GNU timeout and cloudflared. Setup checks the machine,
+installs [Python dependencies](requirements.txt) locally and attempts to install missing tools.
+PyMuPDF is an AGPL dependency. Use a private OS account for one candidate. Their Chrome profile,
+mail credentials and optional earlier profile live under their home directory.
 
-## How this repo changes
-Lessons from the bug-bounty playbook, whose earlier versions collapsed under their own rules:
-- **Boundaries are absolute; the rest is judgment.** The campaign `AGENTS.md` is the only copy of
-  the boundaries, the loop and the stop condition. Keep it under 1,400 words, and the `GOAL.md`
-  block under 2,000 characters.
-- **Fix one-offs with a message to the running agent, not a new rule.** Change the method only for
-  a problem that recurs across campaigns, and prefer deleting text to adding it.
-- **No new mechanisms** (scripts, states, required fields) unless the agent lacks a capability
-  entirely, or for safety.
-- **No tests, no CI.** The scripts are checked by running them.
+The agent runs setup. To prepare a campaign yourself, start in an empty folder.
 
-## Use it responsibly
-You are responsible for what the agent submits in your name. It is told never to invent facts, never
-to solve CAPTCHAs or bypass site security, and never to reply to anyone without your approval, but
-check its work. Some job boards (LinkedIn, Indeed) forbid automated use in their terms; the guides
-keep the agent on employer sites where possible.
+```bash
+git clone --depth 1 https://github.com/Hero988/job-autopilot .autopilot
+bash .autopilot/scripts/setup.sh --cv "/path/to/CV.pdf" --target "Remote support jobs in the UK"
+```
 
-## Licence
-MIT, see [LICENSE](LICENSE).
+PDF, DOCX and UTF-8 text are supported. For a scan the agent must verify the transcription.
+Use `setup.sh --offline` to create only local files without installing packages or checking mail.
+Re-running setup preserves the campaign and adds missing privacy rules to its gitignore.
+
+A connected job mailbox can be reused. Otherwise sign in once when asked. Use
+`bash .autopilot/scripts/setup.sh mail` for a Gmail app password or
+`bash .autopilot/scripts/setup.sh google` for [Gmail OAuth](guides/gmail-api.md).
+Credentials go in `~/.config/job-autopilot/mail.env`. Keep passwords out of chat. If you have
+a connected Gmail tool instead, the agent can use it within the same boundaries while setup is
+pending. Optional Reed or Adzuna keys go in `~/.config/job-autopilot/jobs.env`.
+
+## Keep it running
+
+In a continuous chat, answer questions while the agent works. Without continuous turns, use
+the [optional runner](guides/runner.md) with a configured noninteractive agent. For example, in
+a prepared campaign with a local Codex CLI configured for the required access,
+
+```bash
+python3 .autopilot/scripts/run.py -- codex exec --skip-git-repo-check -
+```
+
+The runner invokes the agent in cycles, watches for owner answers in `INBOX.md`, retries failed
+cycles with backoff and stops on pause or offer. Keep the host awake and the process running.
+Only run one lead. It never schedules a second copy of itself. Access restrictions, expired
+logins, third-party site rules and human verification can limit progress.
+
+From the campaign folder you can check progress or stop work without waiting for a chat turn.
+
+```bash
+python3 .autopilot/scripts/campaign.py brief
+python3 .autopilot/scripts/track.py today
+python3 .autopilot/scripts/campaign.py pause "owner requested"
+```
+
+Use `campaign.py resume` only when you want to restart a paused campaign, then restart your
+agent or runner. A confirmed offer ends the search. Anyone with a browser handoff link has full
+control of the logged-in browser until it expires. Send it privately and end it promptly with
+`browser.py unshare`.
+
+## Existing campaigns
+
+Upgrade between runs. Back up the campaign privately, including its original CV and local state.
+Fast-forward `.autopilot`, run `bash .autopilot/scripts/setup.sh --offline` and install the new
+requirements with `.venv/bin/python -m pip install -r .autopilot/requirements.txt`. Compare your
+campaign's AGENTS.md with [the method](templates/campaign/AGENTS.md) and bring over the new
+version, retaining any owner-specific instructions. Setup preserves a pre-existing method.
+
+Old CSV headers are supported. The first tracker write adds worker and CV fields. Check
+`campaign.py brief` for uncertain attempts, then follow [recovery](guides/applying.md).
+Preserve old proof and unresolved browser tabs. On resume, review any legacy waiting jobs,
+refresh expired dates and build search.json from the current target. Never restore an old
+approval for a different message or candidate.
+
+## Test locally
+
+From the repository root as an unprivileged user on Linux,
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m unittest discover -s tests -v
+```
+
+Use system Chromium, Xvfb and x11vnc for full coverage. The tests use temporary campaigns,
+synthetic candidates, local HTTP fixtures, isolated browsers and a simulated tunnel.
+They cover the whole submission path, lost acknowledgements, workers racing for the same job,
+human input across restarts, approved replies, attachment checks, handoff cleanup and offer stops.
+They never need your Gmail credentials, a model subscription or a real employer.
+
+See [design notes](DESIGN.md) for lessons from earlier campaigns. The detailed guides cover
+[search](guides/search.md), [applying](guides/applying.md), [CVs](guides/cv.md),
+[forms](guides/forms.md), [browser handoffs](guides/browser.md) and [mail](guides/email.md).
+The project is [MIT licensed](LICENSE).

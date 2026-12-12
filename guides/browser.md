@@ -1,4 +1,4 @@
-# Browser: one shared Chrome
+# One shared Chrome
 
 All web work happens in **one headful Google Chrome** on a virtual display. Its persistent profile
 (`~/.local/state/job-autopilot/chrome-profile`) keeps site logins. Every agent connects to it over
@@ -9,9 +9,9 @@ CDP and works in its own tabs. The owner can watch and control it from any PC th
 ```bash
 python3 .autopilot/scripts/browser.py start       # idempotent; safe to run before every task
 python3 .autopilot/scripts/browser.py status      # running?, tabs, Chrome start time, restarts, share
-python3 .autopilot/scripts/browser.py tabs        # id, title, url (query strings removed)
+python3 .autopilot/scripts/browser.py tabs        # tab IDs and hosts only
 python3 .autopilot/scripts/browser.py close ID    # close a tab by id (works on frozen tabs too)
-python3 .autopilot/scripts/browser.py share       # owner link (see Handoff); --minutes N, default 60
+python3 .autopilot/scripts/browser.py share       # private link shown once, --minutes 1–60
 python3 .autopilot/scripts/browser.py unshare     # end the owner link
 python3 .autopilot/scripts/browser.py stop        # everything down; only when the campaign stops
 ```
@@ -64,28 +64,32 @@ Rules (checked on this machine):
 - **Don't trust `document.visibilityState`.** Playwright makes every tab report `visible`.
 - Never print cookies, storage state or tokens. Strip query strings from URLs you log.
 
-## Handoff: when only the owner can act
-CAPTCHAs, "are you human" checks, phone sign-ins and SMS codes typed on a page are the owner's.
-They are **batched**: when one blocks a form, set the job WAITING with a `CHECK:` note, close the
-tab and move on. When the owner is active (or in the daily summary), offer the whole batch in one
-session:
+## Hand a check to the owner
+Before submission, collect CAPTCHAs, sign-ins, SMS and identity checks as `CHECK:` requests.
+Keep working on other jobs. Close a blocked tab if the form can be reopened, otherwise preserve
+its tab ID privately. After a submit attempt, keep the application in `SUBMITTING` until reconciled.
 
-1. `python3 .autopilot/scripts/browser.py share` prints `{"url": ..., "expires": ...}`. It takes
-   about a minute. Running it again, even while the first call is starting, returns the same
-   link. Use `--minutes` to cover the batch.
-2. Open the checks one at a time with `page = browser.handoff_tab(ctx, url)` (its own maximised
-   window, in front). A tab you already filled: `browser.handoff_tab(ctx, page)` raises it as is.
-3. Ask the owner in one chat message: the link; the list of sites and what to do on each ("solve
-   the check, then press Submit"); "this link gives full control of the job browser and expires
-   at <expires>"; "reply 'done' when finished".
-4. **Never write the link into any file** (STATE.md, JOURNAL.md, notes, commits, logs). The
-   password is in it.
-5. Keep applying in background tabs meanwhile. Don't navigate, reload or close handoff tabs.
-6. When the owner replies, check each page, finish the job, close its tab, then `unshare`.
+1. When the owner is available, claim the first waiting job and prepare the form. Bring it to the
+   foreground with `browser.handoff_tab(ctx, page)`. For a new window, pass its URL instead.
+2. Run `python3 .autopilot/scripts/browser.py share --minutes 15` for one session covering the
+   batch. Choose 1–60 minutes. The clock starts as soon as the tunnel starts, including setup.
+   Keep the returned link and expiry together. A second call shows only the expiry. If the link
+   was lost, `unshare` first and create a fresh one.
+3. Give the owner the complete link in private chat, including the fragment after `#`. Name the
+   sites and checks, explain that the link gives full control of the signed-in browser until
+   the stated expiry, and ask them to complete each check and reply "done" without clicking
+   Submit. Never save the link in notes, logs or files. Without a private live channel, have
+   the owner run the share command in their own terminal and open the link there.
+4. Work in background tabs. Leave handoff tabs untouched until the owner replies. Confirm the
+   result, then raise the next tab. If completing a check might itself submit, review the
+   application and run `track.py begin` **before** handing over that check.
+5. End sharing with `browser.py unshare` as soon as the owner finishes, cancels or pauses.
+   Verify each outcome. If still unsent, follow [applying.md](applying.md) for the final review,
+   `track.py begin` and submission. For a job already in `SUBMITTING`, check the portal and email
+   for proof without submitting again.
 
-Ask at once, outside the batch, only for a time-critical code in a flow the owner started. The
-share ends by itself after `--minutes`. If the link doesn't work (free quick tunnels can drop),
-`unshare`, `share` again and send the new link.
+An expiring SMS code in a flow the owner started needs attention now. Share only when the owner
+can act. Free tunnels can drop. If disconnected, end the old session and make a new link.
 
 ## Never
 - **Never solve or bypass a CAPTCHA or bot check automatically.** No solver services, no
@@ -99,17 +103,14 @@ share ends by itself after `--minutes`. If the link doesn't work (free quick tun
 - **`connect` fails after 30 s with a list of tabs:** one tab is hung (frozen page or open dialog)
   and blocks every agent. If it is yours, `browser.py close ID`; otherwise tell the lead.
   `connect(p, timeout=...)` takes milliseconds.
-- **Chrome restarted:** `start`/`connect` print a notice on stderr, and `status` shows the new
-  start time and a restart count. The last tabs are reopened under **new ids**, so saved ids
-  return `None` and filled forms may be empty: reopen the job from its URL. If you had clicked
-  Submit, look for proof before redoing it: an acknowledgement email, the site's "my
-  applications", or the success URL in Chrome's history:
-  ```bash
-  cp ~/.local/state/job-autopilot/chrome-profile/Default/History /tmp/h.sqlite   # read a copy
-  python3 -c "import sqlite3; print(sqlite3.connect('/tmp/h.sqlite').execute(\"SELECT url FROM urls WHERE url LIKE '%example.com/apply%' ORDER BY last_visit_time DESC LIMIT 5\").fetchall())"
-  ```
-- **`start` fails:** read `~/.local/state/job-autopilot/logs/chrome.log` (or `xvfb.log`), run
-  `browser.py stop`, then `start` again.
+- **Chrome restarted.** Restored tabs have new IDs and may have lost form data. Reopen unsent
+  work from the advert. For uncertain submissions, check the portal and acknowledgements first.
+  A timeout or missing email cannot establish that an application failed.
+- **Port or display already occupied.** Leave unrelated processes alone. Select an unused
+  `JOBS_CDP_PORT` or `JOBS_DISPLAY` consistently for every worker. If the profile lock belongs
+  to another host, leave it in place. The helper uses Linux `/proc` to check process ownership.
+- **Startup failed.** Check the private machine logs in `~/.local/state/job-autopilot/logs/`.
+  Coordinate any restart with all workers. Remote sharing also needs GNU `timeout` from coreutils.
 - **Signed out of a site:** sign in again in the shared Chrome; a human check goes to the batch.
 - **`share` fails:** it prints the reason (logs as above). `unshare` also stops processes left by
   an interrupted share. If cloudflared gets no tunnel, retry in a few minutes.

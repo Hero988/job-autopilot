@@ -485,8 +485,8 @@ def job_posting(blocks):
         def place(v):
             v = v.get("address", v) if isinstance(v, dict) else v
             if isinstance(v, dict):
-                return ", ".join(str(name(v.get(k))) for k in ("streetAddress", "addressLocality", "addressRegion",
-                                                               "postalCode", "addressCountry") if v.get(k))
+                keys = ("streetAddress", "addressLocality", "addressRegion", "postalCode", "addressCountry")
+                return ", ".join(str(name(v[k])) for k in keys if v.get(k)) or name(v)
             return v
         many = lambda v: [w for w in (v if isinstance(v, list) else [v]) if w]
         sal = x.get("baseSalary") or {}
@@ -568,18 +568,25 @@ def enable_hint(off):
     return {n: "set %s in the environment or %s (%s)" % (" + ".join(SOURCES[n][2]), KEYS_FILE, KEY_HELP[n])
             for n in off}
 
-def cmd_search(a):
-    if not a["q"]:
-        usage()
-    a["days"] = 14 if a["days"] is None else a["days"]
+def search_tasks(a, sources):
+    """Build requests for selected feeds. Skip sources without credentials."""
     tasks = []
-    for name, (fn, calls, env) in [x for x in SOURCES.items() if x[0] not in keyed_off()]:
+    off = keyed_off()
+    for name in sources:
+        if name in off:
+            continue
+        fn, calls, _ = SOURCES[name]
         if calls == "page":
             tasks += [(name, paged, (fn, q, a)) for q in a["q"]]
         elif calls == "query":
             tasks += [(name, fn, (q, a, 1)) for q in a["q"]]
         else:
             tasks.append((name, fn, ()))
+    return tasks
+
+
+def collect(tasks):
+    """Run independent feeds and boards in parallel. Keep successful sources on partial failure."""
     rows, fetched, errors = [], {}, []
     with ThreadPoolExecutor(max_workers=16) as ex:
         for name, f in [(n, ex.submit(fn, *args)) for n, fn, args in tasks]:
@@ -588,7 +595,17 @@ def cmd_search(a):
                 rows += got
                 fetched[name] = fetched.get(name, 0) + len(got)
             except Exception as e:  # one broken source never stops the run
-                errors.append({"source": name, "error": err(e)})
+                # Provider errors may contain credential-bearing URLs.
+                message = f"HTTP {e.code}" if isinstance(e, urllib.error.HTTPError) else type(e).__name__
+                errors.append({"source": name, "error": message})
+    return rows, fetched, errors
+
+
+def cmd_search(a):
+    if not a["q"]:
+        usage()
+    a["days"] = 14 if a["days"] is None else a["days"]
+    rows, fetched, errors = collect(search_tasks(a, SOURCES))
     jobs, dropped = refine(rows, a, a["per_company"])
     jobs = jobs[:a["max"]]
     off = keyed_off()

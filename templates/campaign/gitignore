@@ -7,3 +7,7 @@ __pycache__/
 *.pyc
 *.lock
 *.tmp
+INBOX.md
+letters/
+.autopilot/
+questions.json

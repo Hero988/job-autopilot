@@ -7,7 +7,7 @@ JSON on stdout. Never prints the password. Exit 0 ok, 1 error, 2 usage.
   python3 mail.py auth [CLIENT_SECRET.json]      Gmail API: sign in once in a browser, save the refresh token (setup.sh google)
   python3 mail.py search "GMAIL QUERY" [--max 20] [--brief]   e.g. 'newer_than:3d -label:autopilot/seen'; "more": true = raise --max
                                                  (--brief: one line per message: id, date, sender, subject)
-  python3 mail.py sweep [--since 3d|2h|EPOCH|ISO] [--max 100] [--all]   new mail in every folder incl. Spam (not Sent, Drafts,
+  python3 mail.py sweep [--since 30d|2h|EPOCH|ISO] [--max 100] [--all]   new mail in every folder incl. Spam (not Sent, Drafts,
                                                  Trash), one line each with a class hint by keyword; skips autopilot/seen unless --all
   python3 mail.py show ID.. [--chars 4000] [--full-links]   headers, text, links (text + URL minus tracking/sign-in parts), codes, attachments,
                                                  bounce info; full URLs only with --full-links
@@ -21,10 +21,11 @@ JSON on stdout. Never prints the password. Exit 0 ok, 1 error, 2 usage.
                                                  (--force only when the owner asked for that message to go)
   python3 mail.py delete ID.. --permanent        delete for ever (only messages already in Trash/Spam)
   python3 mail.py bounces [--hours 72]           delivery failures: failed recipient, reason, original subject
-  python3 mail.py send --to X --subject S (--body TEXT | --body-file F) [--attach F].. [--cc X]
+  python3 mail.py send --application ID --by NAME --to X --subject S (--body TEXT | --body-file letters/ID.txt) --attach CV
+                                                 after track.py begin. Outside campaigns --application, --by and CV are optional.
                                                  NEW messages only (refuses Re:/Fwd: subjects; use reply)
-  python3 mail.py reply ID (--body TEXT | --body-file F) --approved "OWNER'S WORDS" [--attach F]..
-                                                 threaded reply to Reply-To/From; logs the approval in JOURNAL.md
+  python3 mail.py reply ID --to ADDRESS --draft-hash HASH (--body TEXT | --body-file F) --approved "OWNER'S WORDS" [--attach F]..
+                                                 after draft --reply-to-id, approve that draft and recipient; logs the hash in JOURNAL.md
   python3 mail.py draft [--to X] [--subject S] (--body TEXT | --body-file F) [--attach F].. [--reply-to-id ID]
                                                  saved to Drafts, never sent
 
@@ -37,13 +38,13 @@ label: in: -label: rfc822msgid: {a b} or a OR b, and plain words. newer_than: m 
 Config: ~/.config/job-autopilot/mail.env (mode 600), or the file named by $JOBS_MAIL_ENV:
   MAIL_USER=you@gmail.com   MAIL_APP_PASSWORD=xxxx xxxx xxxx xxxx (spaces are stripped)
   optional: MAIL_IMAP_HOST=imap.gmail.com MAIL_IMAP_PORT=993 MAIL_IMAP_SSL=1
-            MAIL_SMTP_HOST=smtp.gmail.com MAIL_SMTP_PORT=465 MAIL_SMTP_SSL=1 (0 = plain, STARTTLS if offered)
+            MAIL_SMTP_HOST=smtp.gmail.com MAIL_SMTP_PORT=465 MAIL_SMTP_SSL=1 (0 = require STARTTLS)
             MAIL_FROM_NAME="Full Name"   (display name on sent mail)
   Gmail API instead of IMAP/SMTP (guides/gmail-api.md; `mail.py auth CLIENT.json`, run by setup.sh google, writes these):
             MAIL_GOOGLE_CLIENT_ID=...  MAIL_GOOGLE_CLIENT_SECRET=...  MAIL_GOOGLE_REFRESH_TOKEN=...
             (access tokens are cached in ~/.local/state/job-autopilot/token.json, mode 600)
 Python API: load_config(); `with imap() as b:` b.search(q, mx), b.show(id), b.label(id, add, remove), b.act(verb, id);
-  send_message(to, subject, body, attachments=(), cc=None, reply_to_id=None) -> dict.
+  send_message(to, subject, body, attachments=()) -> dict (new messages only).
 """
 import base64, email, email.policy, getpass, hashlib, html, http.client, http.server, imaplib, json, mimetypes, os, re, secrets
 import random, select, smtplib, socket, ssl, sys, threading, time, urllib.error, urllib.parse, urllib.request
@@ -51,7 +52,9 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime
 from email.message import EmailMessage
-from email.utils import formataddr, formatdate, make_msgid, parseaddr, parsedate_to_datetime
+from email.utils import formataddr, formatdate, getaddresses, make_msgid, parseaddr, parsedate_to_datetime
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 SPECIAL = ("All", "Trash", "Drafts", "Sent", "Junk", "Archive")
 FALLBACK = {"Trash": ["Trash", "Deleted Items", "Deleted Messages", "Bin"], "Drafts": ["Drafts"], "Junk": ["Junk", "Spam"],
@@ -64,7 +67,7 @@ ALNUM_HINT = re.compile(r"\b(codes?|verification|verify|otp|one[- ]time|passcode
 NOT_CODE = re.compile(r"promo|discount|voucher|coupon|referr|reference|\bref\b|job code|requisition|order (no|number|id)|invoice|post ?code|zip", re.I)
 FOOTER = re.compile(r"©|\(c\)|copyright|unsubscribe|\b(LLC|Inc|Ltd|Limited|PLC|GmbH|Street|Avenue|Road|Floor|Suite|Parkway|"
                     r"Boulevard|Blvd)\b", re.I)  # company footers and addresses: a code's line never has these
-URL_RE = re.compile(r"https?://[^\s<>\"')\]]+")
+URL_RE = re.compile(r"https?://[^\s<>\"')\]]+", re.I)
 BOUNCE_SUBJ = re.compile(r"undeliver|delivery status notification|failure notice|returned mail|delivery fail|"
                          r"could not be delivered|mail delivery failed|delivery has failed", re.I)
 HEADER_MSGID = "BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]"
@@ -72,18 +75,21 @@ JOB_LABEL = re.compile(r"(^|/)jobs?[ _-]?(search)?(/|$)", re.I)  # Jobs/, JobSea
 JOB_FREE = re.compile(r"/(alerts?|accounts?)$", re.I)  # ...except job alerts and used sign-up mail, which may go
 RATE_LIMIT = re.compile(r"rateLimitExceeded|userRateLimitExceeded|RESOURCE_EXHAUSTED|quota exceeded|too many requests", re.I)
 SWEEP_CLASSES = [(c, re.compile(r, re.I)) for c, r in [  # over sender, subject, snippet; first match wins; only a hint
+    ("offer?", r"offer letter|(?:pleased|delighted|happy) to offer|offer of employment|job offer|(?:formal|verbal|conditional) offer|"
+               r"employment contract|contract of employment|offer you (?:the |a )?(?:position|role)"),
     ("bounce", BOUNCE_SUBJ.pattern + r"|mailer-daemon|postmaster"),
     ("code", r"verification code|security code|one[- ]time (pass)?code|passcode|\botp\b|verify your (email|account)|"
              r"confirm your (email|account)|activate your account|sign[- ]?in (code|link)|login code|reset your password"),
     ("rejection", r"unfortunately|not (to )?(be )?progress|other candidates|unsuccessful|not been successful|regret to|"
                   r"decided to (move forward|proceed|pursue) with|no longer (being )?considered|position has been filled"),
-    ("alert", r"job alert|jobs? for you|new jobs|recommended jobs|matching jobs|jobs you may|jobs? (digest|picks)|similar jobs"),
-    ("offer?", r"offer letter|pleased to offer|offer of employment|job offer|formal offer|verbal offer|contract of employment"),
     ("interview", r"interview|schedule a (call|chat|time)|book a (call|time|slot)|your availability|phone screen|calendly"),
     ("assessment", r"assessment|skills? test|hirevue|questionnaire|coding challenge|take-home|complete the (test|task)"),
+    ("action", r"action required|please (?:respond|reply|provide|complete)|deadline|next steps?|additional information"),
     ("ack", r"received your application|thanks? (you )?for (applying|your application|your interest)|application (received|"
             r"submitted|confirmation)|successfully (applied|submitted)|we('ve| have) received"),
+    ("alert", r"job alert|jobs? for you|new jobs|recommended jobs|matching jobs|jobs you may|jobs? (digest|picks)|similar jobs"),
 ]]
+PRIORITY = ("offer?", "interview", "assessment", "action", "bounce", "rejection", "ack", "code", "other", "alert")
 
 socket.setdefaulttimeout(60)
 
@@ -153,22 +159,24 @@ def anchors(msg):
     return out
 
 
-# Query parameters dropped from shown links: tracking, and anything that may sign you in. Short ids that
-# name a job (?jk=, ?id=, ?gh_jid=) stay, so a job-alert email still shows one link per job.
-LINK_DROP = re.compile(r"utm_.*|_ga|_gl|gclid|fbclid|msclkid|mc_[ce]id|trk.*|tracking.*|ref.*|.*src|source|from|campaign|lever-.*|"
-                       r".*token.*|.*sig.*|.*auth.*|.*key.*|.*code.*|.*session.*|.*hash.*|e|u|email|user.*|login.*",
-                       re.I)
+JOB_ARG = re.compile(r"jk|vjk|job_?id|gh_jid|vacancy_?id|requisition_?id", re.I)
 
 
 def short_url(u):
-    """scheme://host/path (long paths cut) plus short job ids; "…" marks dropped tracking or sign-in parameters."""
-    p = urllib.parse.urlsplit(u)
-    path = p.path if len(p.path) <= 50 else p.path[:49] + "…"
+    """Display origins and known job IDs only. Login links can encode secrets in the path too."""
+    try:
+        p = urllib.parse.urlsplit(u)
+        if not p.hostname or p.scheme not in ("http", "https"):
+            return "[hidden link]"
+    except ValueError:
+        return "[invalid link]"
+    origin = f"{p.scheme}://{p.hostname}"
     pairs = urllib.parse.parse_qsl(p.query, keep_blank_values=True)
-    keep = [(k, v) for k, v in pairs if not LINK_DROP.fullmatch(k) and len(v) <= 24][:3]
+    keep = [(k, v) for k, v in pairs if JOB_ARG.fullmatch(k) and re.fullmatch(r"[a-zA-Z0-9_-]{1,24}", v)][:3]
+    if LINK_HINT.search(urllib.parse.unquote(p.path)):
+        keep = []
     qs = urllib.parse.urlencode(keep)
-    more = "…" if len(keep) < len(pairs) or (p.query and not pairs) else ""
-    return f"{p.scheme}://{p.netloc}{path}" + (f"?{qs}{'&' if qs and more else ''}{more}" if qs or more else "")
+    return origin + "/…" + ("?" + qs if qs else "")
 
 
 def shorten(text):
@@ -192,7 +200,11 @@ def part_text(part):
     try:
         return part.get_content()
     except Exception:
-        return (part.get_payload(decode=True) or b"").decode(part.get_content_charset() or "utf-8", "replace")
+        raw = part.get_payload(decode=True) or b""
+        try:
+            return raw.decode(part.get_content_charset() or "utf-8", "replace")
+        except LookupError:
+            return raw.decode("utf-8", "replace")
 
 
 def atts_of(msg):
@@ -293,7 +305,10 @@ class Box:
         use_ssl, host = flag(cfg.get("MAIL_IMAP_SSL"), True), cfg.get("MAIL_IMAP_HOST") or "imap.gmail.com"
         port = int(cfg.get("MAIL_IMAP_PORT") or (993 if use_ssl else 143))
         self.where = f"{host}:{port}"
-        self.m = imaplib.IMAP4_SSL(host, port) if use_ssl else imaplib.IMAP4(host, port)
+        tls = ssl.create_default_context()
+        self.m = imaplib.IMAP4_SSL(host, port, ssl_context=tls) if use_ssl else imaplib.IMAP4(host, port)
+        if not use_ssl:
+            self.m.starttls(ssl_context=tls)
         self.m.login(user, pw)
         typ, dat = self.m.capability()
         self.caps = set((dat[0] or b"").decode().upper().split()) if typ == "OK" else set(self.m.capabilities)
@@ -521,15 +536,22 @@ class Box:
         for f in [f for f in folders if f in self.folders and f not in drop]:
             self.select(f)
             uids = self.uid_search(*(crit or ["ALL"]))
-            self.more |= len(uids) > mx * 3
-            for r in self.fetch(uids[-mx * 3:], "BODY.PEEK[]<0.300000>"):
-                s = self.summary(f, r)
-                if not after <= s["_t"] < until or (has_att and not s["has_attachments"]) or (s["_mid"] and s["_mid"] in skip_mids):
-                    continue
-                if (s["_mid"] or s["id"]) in res:
-                    res[s["_mid"] or s["id"]]["labels"] += s["labels"]
-                else:
-                    res[s["_mid"] or s["id"]] = s
+            # Seen copies can occupy many whole pages. Filtering only the newest page
+            # would report "more" forever and never reach older unread applications.
+            found = set()
+            for end in range(len(uids), 0, -50):
+                for r in self.fetch(uids[max(0, end - 50):end], "BODY.PEEK[]<0.300000>"):
+                    s = self.summary(f, r)
+                    if not after <= s["_t"] < until or (has_att and not s["has_attachments"]) or (s["_mid"] and s["_mid"] in skip_mids):
+                        continue
+                    key = s["_mid"] or s["id"]
+                    found.add(key)
+                    if key in res:
+                        res[key]["labels"] += s["labels"]
+                    else:
+                        res[key] = s
+                if len(found) > mx:
+                    break
         self.more |= len(res) > mx
         return sorted(res.values(), key=lambda s: -s["_t"])[:mx]
 
@@ -549,7 +571,8 @@ class Box:
         codes = find_codes(d["subject"] + "\n" + text)
         if not full_links:
             text = shorten(text)
-            links = list({(names.get(l, ""), short_url(l)): 1 for l in links})  # deduped after shortening
+            d["subject"] = shorten(d["subject"])
+            links = [(shorten(names.get(l, "")), short_url(l)) for l in links]
         else:
             links = [(names.get(l, ""), l) for l in links]
         rcpt = hdr(msg, "Delivered-To") or hdr(msg, "X-Original-To")
@@ -558,7 +581,7 @@ class Box:
                   "links": [{"text": t, "url": u} for t, u in links[:40]], "codes": codes,
                   "attachments": [{"index": i, "name": p.get_filename() or f"part{i}", "type": p.get_content_type(),
                                    "size": len(p.get_payload(decode=True) or b"")} for i, p in enumerate(atts_of(msg))]})
-        if rcpt and rcpt.lower() not in (d["to"] + d["cc"]).lower():
+        if rcpt and rcpt.lower() not in {addr.lower() for _, addr in getaddresses([h for h in (d["to"], d["cc"]) if h])}:
             d["delivered_to"] = rcpt
         if is_bounce(msg):
             d["bounce"] = bounce_info(msg)
@@ -589,8 +612,10 @@ class Box:
         self.uid("STORE", u, op, value)
 
     def expunge(self, u):  # UID EXPUNGE only touches this message
+        if "UIDPLUS" not in self.caps:
+            raise MailError("server cannot expunge one message safely (UIDPLUS required)")
         self.uid("STORE", u, "+FLAGS.SILENT", "(\\Deleted)")
-        self.uid("EXPUNGE", u) if "UIDPLUS" in self.caps else self.m.expunge()
+        self.uid("EXPUNGE", u)
 
     def move(self, mid, dest):
         folder, u = self.locate(mid)
@@ -601,6 +626,8 @@ class Box:
         if "MOVE" in self.caps:
             self.uid("MOVE", u, q(dest))
         else:
+            if "UIDPLUS" not in self.caps:
+                raise MailError("server cannot move one message safely (MOVE or UIDPLUS required)")
             self.uid("COPY", u, q(dest))
             self.expunge(u)
         return mid if self.gmail else (self.find_msgid(dest, msgid) if msgid else None)
@@ -636,7 +663,7 @@ class Box:
         folder, u = self.locate(mid)
         recs = self.fetch([u], body=None)
         if not recs:
-            return ""
+            raise MailError(f"cannot check protection for {mid}")
         meta = recs[0]["meta"]
         labels = gm_labels(meta) if self.gmail else [folder.replace(self.delim, "/")]
         why = [l for l in labels if (JOB_LABEL.search(l) and not JOB_FREE.search(l)) or l in ("\\Starred", "\\Important")]
@@ -748,7 +775,10 @@ class Api(Box):
             raise MailError(f"{', '.join(miss)} missing in {cfg['path']}: the owner runs setup.sh google")
         self.base = setting(cfg, "MAIL_GOOGLE_API_BASE", API_BASE).rstrip("/") + "/"
         self.gmail, self.caps, self.where, self.threads, self._folders = True, set(), self.base.split("/")[2], {}, None
-        cfg["MAIL_USER"] = cfg.get("MAIL_USER") or self.req("GET", "profile")["emailAddress"]
+        account = self.req("GET", "profile")["emailAddress"]
+        if cfg.get("MAIL_USER") and cfg["MAIL_USER"].casefold() != account.casefold():
+            raise MailError("signed-in Gmail account differs from MAIL_USER")
+        cfg["MAIL_USER"] = account
 
     def token(self, fresh=False):
         """Access token: from this process, else the cache file (mode 600), else refreshed with the refresh token."""
@@ -766,9 +796,14 @@ class Api(Box):
             cfg["_access_token"] = r["access_token"]  # in cfg so scrub() hides it too
             try:
                 os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-                with os.fdopen(os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
-                    json.dump({"key": key, "access_token": r["access_token"], "expires": time.time() + int(r.get("expires_in", 3600))}, f)
-                os.replace(path + ".tmp", path)
+                # Concurrent helpers may refresh different credentials. Publish a complete file at once.
+                with NamedTemporaryFile("w", dir=os.path.dirname(path), delete=False) as f:
+                    try:
+                        json.dump({"key": key, "access_token": r["access_token"], "expires": time.time() + int(r.get("expires_in", 3600))}, f)
+                        f.flush()
+                        os.replace(f.name, path)
+                    finally:
+                        Path(f.name).unlink(missing_ok=True)
             except OSError:
                 pass
         return cfg["_access_token"]
@@ -881,14 +916,17 @@ class Api(Box):
         return rec
 
     def search(self, query, mx=20):
-        ids, page = [], None
+        ids, page, pages = [], None, set()
         while len(ids) < mx:
             query_args = {"q": query, "maxResults": min(mx - len(ids), 500), "includeSpamTrash":
                           str(bool(re.search(r"(^|\s)in:(trash|bin|spam|anywhere)\b", query))).lower()}
             r = self.req("GET", "messages", **query_args, **({"pageToken": page} if page else {}))
             ids, page = ids + [m["id"] for m in r.get("messages", [])], r.get("nextPageToken")
-            if not page or not r.get("messages"):
+            if not page:
                 break
+            if page in pages:
+                raise MailError("Gmail returned a repeated page token; retry this sweep")
+            pages.add(page)
         self.more = bool(page)
         self.token()
         with ThreadPoolExecutor(4) as pool:  # the per-user quota (~50 reads a second) is shared by every helper
@@ -961,7 +999,7 @@ def auth(path=None):
     verifier, state, got = secrets.token_urlsafe(64), secrets.token_urlsafe(16), {}
 
     def take(qs):
-        if qs.get("state", [state])[0] != state:
+        if qs.get("state", [None])[0] != state:
             return say("That address is from an older sign-in link: use the newest one.")
         got.update({k: qs[k][0] for k in ("code", "error") if qs.get(k)})
 
@@ -995,7 +1033,7 @@ def auth(path=None):
             stdin_open = bool(line)
             if line.strip():
                 take(urllib.parse.parse_qs(line.strip().split("?", 1)[-1].split("#")[0]) if "code=" in line or "error=" in line
-                     else {"code": [line.strip()]})
+                     else {"code": [line.strip()], "state": [state]})
         elif not stdin_open:
             time.sleep(0.5)
     srv.shutdown()
@@ -1060,9 +1098,10 @@ def smtp_send(cfg, msg):
     try:
         if not use_ssl:
             s.ehlo()
-            if s.has_extn("starttls"):
-                s.starttls(context=ssl.create_default_context())
-                s.ehlo()
+            if not s.has_extn("starttls"):
+                raise MailError("SMTP requires TLS before authentication")
+            s.starttls(context=ssl.create_default_context())
+            s.ehlo()
         s.login(cfg["MAIL_USER"], cfg["MAIL_APP_PASSWORD"])
         return s.send_message(msg) if msg is not None else {}
     finally:
@@ -1072,28 +1111,125 @@ def smtp_send(cfg, msg):
             pass
 
 
-def send_message(to, subject, body, attachments=(), cc=None, reply_to_id=None, cfg=None):
-    cfg = cfg or load_config()
-    with imap(cfg) as b:
-        msg = build(cfg, to, subject, body, attachments, cc, b.message(reply_to_id)[2] if reply_to_id else None)
-        if isinstance(b, Api):
-            mid, refused = b.send(msg), {}
-        else:
-            refused = smtp_send(cfg, msg)
-            # Gmail files sent mail itself; other servers need a copy APPENDed to Sent
-            mid = b.find_msgid(b.special["All"], msg["Message-ID"], tries=5) if b.gmail else b.append("Sent", msg, "(\\Seen)")
-        res = {"sent": True, "message_id": msg["Message-ID"], "id": mid, "to": msg["To"], "subject": subject,
-               "attachments": [os.path.basename(a) for a in attachments], "refused": refused}
-        if b.gmail and mid:
-            res["link"] = GMAIL_LINK + mid
-        return res
+def recipient(values):
+    """Collapse a single well-formed mailbox to its address. Never forward a raw Reply-To."""
+    values = [values] if isinstance(values, str) else list(values or ())
+    if len(values) != 1 or re.search(r"[\r\n]", str(values[0])):
+        raise MailError("one recipient address required")
+    header = email.policy.default.header_factory("To", str(values[0]))
+    if header.defects or len(header.addresses) != 1:
+        raise MailError("one valid recipient address required")
+    addr = header.addresses[0].addr_spec
+    if not re.fullmatch(r"[^\s,;<>@]+@[^\s,;<>@]+", addr):
+        raise MailError("invalid recipient address")
+    return addr
 
 
-def when_of(s):
+def deliver(b, msg, attachments):
+    if isinstance(b, Api):
+        mid, refused = b.send(msg), {}
+    else:
+        refused = smtp_send(b.cfg, msg)
+        mid = b.find_msgid(b.special["All"], msg["Message-ID"], tries=5) if b.gmail else b.append("Sent", msg, "(\\Seen)")
+    res = {"sent": True, "message_id": msg["Message-ID"], "id": mid, "to": msg["To"], "subject": msg["Subject"],
+           "attachments": [os.path.basename(a) for a in attachments], "refused": refused}
+    if b.gmail and mid:
+        res["link"] = GMAIL_LINK + mid
+    return res
+
+
+def in_campaign():
+    return any(Path(p).exists() for p in (".autopilot", "STATE.md", "applications.csv", "TARGET.md"))
+
+
+def reserve(marker, msg):
+    """Create one durable attempt record before dispatch. Never replay an ambiguous send."""
+    marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
-        return datetime.fromisoformat(s["date"]).timestamp()
-    except (ValueError, TypeError):
-        return time.time()  # unreadable Date header: treat as new
+        with marker.open("x", encoding="utf-8") as f:
+            f.write(msg["Message-ID"] + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        fd = os.open(marker.parent, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except FileExistsError:
+        raise MailError(f"send already attempted; check Sent using the Message-ID in {marker} before any further action")
+
+
+@contextmanager
+def active_campaign():
+    """Serialize dispatch reservations with pause and offer transitions."""
+    import track
+    with track.locked() as box:
+        if track.campaign_status(box["rows"]) != "APPLYING":
+            raise MailError("campaign is not active")
+        yield box["rows"]
+
+
+def reserve_application(app, worker, msg, path):
+    import track
+    with active_campaign() as rows:
+        row = track.get(rows, app)
+        if row["status"] != "SUBMITTING" or row["worker"] != worker:
+            raise MailError("call track.py begin with this application and worker immediately before sending")
+        # Check the final MIME payload, closing the window between reading and sending a changed CV.
+        cv = next(msg.iter_attachments())
+        if row["cv"] != str(path) or hashlib.sha256(cv.get_payload(decode=True)).hexdigest() != row["cv_sha256"]:
+            raise MailError("attach exactly the CV recorded by track.py begin")
+        # Reconciliation with proof of non-delivery changes notes, even for attempts in the same second.
+        key = hashlib.sha256(json.dumps([row["updated"], row["notes"]]).encode()).hexdigest()[:16]
+        reserve(Path("work/mail-applications") / f"{app}-{key}", msg)
+
+
+def send_message(to, subject, body, attachments=(), cc=None, reply_to_id=None, cfg=None, application=None, worker=None):
+    """New messages only. Replies use the approved draft flow below."""
+    if cc or reply_to_id or re.match(r"\s*(re|fwd?|fw)\s*:", subject, re.I):
+        raise MailError("new single-recipient mail only; use reply for an approved draft")
+    addr = recipient(to)
+    if in_campaign() or application or worker:
+        if not (re.fullmatch(r"A\d+", application or "") and worker and len(attachments) == 1):
+            raise MailError("campaign sends require --application ID --by NAME and exactly one --attach CV")
+        path = Path(attachments[0]).resolve(strict=True).relative_to(Path.cwd())
+        if path.parts[0] != "cv" or path.suffix.lower() not in {".pdf", ".docx", ".txt"}:
+            raise MailError("campaign application attachment must be a CV in cv/")
+        attachments = [path]
+    with imap(cfg) as b:
+        msg = build(b.cfg, addr, subject, body, attachments)
+        if application:
+            reserve_application(application, worker, msg, path)
+        return deliver(b, msg, attachments)
+
+
+def reply_draft(b, mid, body, attachments):
+    """Fingerprint exactly what will be delivered, including recipient, thread and attachment bytes."""
+    orig = b.message(mid)[2]
+    to = recipient(orig.get_all("Reply-To") or orig.get_all("From"))
+    subj = "Re: " + re.sub(r"^\s*re\s*:\s*", "", hdr(orig, "Subject"), flags=re.I)
+    msg = build(b.cfg, to, subj, body, attachments, orig=orig)
+    headers = [hdr(msg, k) for k in ("From", "To", "Subject", "In-Reply-To", "References")]
+    parts = [(p.get_content_type(), p.get_filename(), hashlib.sha256(p.get_payload(decode=True)).hexdigest())
+             for p in msg.walk() if not p.is_multipart()]
+    digest = hashlib.sha256(json.dumps([gid(mid) if b.gmail else mid, headers, parts]).encode()).hexdigest()
+    return msg, digest
+
+
+def approved_reply(b, mid, addr, body, attachments, digest):
+    msg, expected = reply_draft(b, mid, body, attachments)
+    if recipient(addr) != msg["To"] or digest != expected:
+        raise MailError("draft or recipient changed; draft again and obtain fresh approval")
+    marker = Path("work/replies") / expected
+    if in_campaign():
+        with active_campaign():
+            reserve(marker, msg)
+    else:
+        reserve(marker, msg)
+    res = deliver(b, msg, attachments)
+    with open("JOURNAL.md", "a", encoding="utf-8") as f:
+        f.write(f"{time.strftime('%Y-%m-%d %H:%M', time.gmtime())} REPLY approved draft {expected} sent {res['id']}\n")
+    return dict(res, journal=True)
 
 
 def since_of(v):
@@ -1107,7 +1243,7 @@ def since_of(v):
 
 
 def classify(s):
-    text = " ".join((s["from"], s["subject"], s.get("snippet", "")))
+    text = " ".join((s["from"], s["subject"], s.get("snippet", s.get("text", "")[:400])))
     return next((c for c, rx in SWEEP_CLASSES if rx.search(text)), "other")
 
 
@@ -1120,7 +1256,43 @@ def brief(s, cls=None):
     except (ValueError, TypeError):
         when = str(s["date"])[:16]
     where = "".join(f" [{w}]" for w, l in (("spam", "\\Spam"), ("trash", "\\Trash")) if l in s["labels"])
-    return f"{s['id']} {when} " + (f"{cls:<10} " if cls else "") + f"{who} | {' '.join(s['subject'].split())[:100]}{where}"
+    subject = shorten(" ".join(s["subject"].split()))[:100]
+    return f"{s['id']} {when} " + (f"{cls:<10} " if cls else "") + f"{shorten(who)} | {subject}{where}"
+
+
+def sweep_floor(user):
+    """Keep the original horizon fixed. Only applying autopilot/seen acknowledges a message."""
+    key = hashlib.sha256(user.casefold().encode()).hexdigest()[:16]
+    path = Path("work") / f"mail-sweep-{key}.json"
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    since = int(since_of("30d"))
+    if Path("STATE.md").is_file():  # include the gap on upgrades from pre-checkpoint campaigns
+        last = re.search(r"Last mail sweep \(UTC\):\s*(\d{4}-\d\d-\d\d[ T]\d\d:\d\d)", Path("STATE.md").read_text(encoding="utf-8"))
+        if last:
+            since = min(since, int(since_of(last.group(1) + "Z")) - 86400)
+    try:
+        with path.open("x", encoding="utf-8") as f:
+            json.dump({"since": since}, f)
+    except FileExistsError:
+        since = int(json.loads(path.read_text(encoding="utf-8"))["since"])
+    return since
+
+
+def sweep(b, since, limit, include_seen):
+    # Use server receipt time. The sender's Date header can be weeks off.
+    query = f"in:anywhere after:{int(since)} -in:sent -in:drafts -in:trash"
+    if not include_seen:
+        query += " -label:autopilot/seen"
+    rows = {s["id"]: s for s in b.search(query, limit)}
+    more = b.more
+    if more and b.gmail:
+        # A burst of job alerts should not bury an older action. Review the
+        # backlog in further passes after labelling the completed messages.
+        urgent = " {subject:offer subject:contract subject:interview subject:assessment subject:deadline}"
+        rows.update((s["id"], s) for s in b.search(query + urgent, min(limit, 40)))
+    ranked = sorted(rows.values(), key=lambda s: PRIORITY.index(classify(s)))[:limit]
+    return {"since": datetime.fromtimestamp(since).astimezone().isoformat(timespec="seconds"),
+            "count": len(ranked), "more": more, "messages": [brief(s, classify(s)) for s in ranked]}
 
 
 def parse_args(argv, flags=("--permanent", "--force", "--full-links", "--brief", "--all")):
@@ -1128,7 +1300,9 @@ def parse_args(argv, flags=("--permanent", "--force", "--full-links", "--brief",
     while i < len(argv):
         if argv[i] in flags:
             opt.setdefault(argv[i], []).append(True)
-        elif argv[i].startswith("--") and i + 1 < len(argv):
+        elif argv[i].startswith("--"):
+            if i + 1 >= len(argv) or argv[i + 1].startswith("--"):
+                out({"error": "missing value for " + argv[i]}, 2)
             opt.setdefault(argv[i], []).append(argv[i + 1])
             i += 1
         else:
@@ -1148,40 +1322,56 @@ def main(argv):
         sys.exit(2)
     pos, opt = parse_args(argv[1:])
     one = lambda k, d=None: opt.get(k, [d])[-1]
-    body = open(one("--body-file"), encoding="utf-8").read() if one("--body-file") else one("--body")
+    if cmd == "send" and in_campaign() and one("--body-file"):
+        path = Path(one("--body-file")).resolve(strict=True).relative_to(Path.cwd())
+        if not re.fullmatch(r"A\d+", one("--application", "")) or path != Path("letters") / f"{one('--application')}.txt":
+            out({"error": "campaign application text belongs in letters/ID.txt"}, 2)
+    body = Path(one("--body-file")).read_text(encoding="utf-8") if one("--body-file") else one("--body")
     cfg = load_config()
+    if cmd in ("search", "sweep") and int(one("--max", 100)) < 1:
+        out({"error": "--max must be positive"}, 2)
     if cmd == "auth":
         out(auth(pos[0] if pos else None))
-    if cmd == "send":
-        if not (one("--to") and one("--subject") and body is not None):
-            out({"error": "send needs --to, --subject and --body or --body-file"}, 2)
-        if re.match(r"\s*(re|fwd?|fw)\s*:", one("--subject"), re.I):
-            out({"error": "send is for NEW messages only; use reply ID ... --approved"}, 2)
-        out(send_message(opt["--to"], one("--subject"), body, opt.get("--attach", []), opt.get("--cc")))
-    if cmd == "reply":
-        approved = " ".join((one("--approved") or "").split())
-        if not pos or body is None:
-            out({"error": "reply ID (--body TEXT | --body-file F) --approved \"OWNER'S WORDS\""}, 2)
-        if not approved:
-            out({"error": "refused: reply needs the owner's approval words in --approved. Draft it and ask the owner."}, 2)
+    if cmd in ("send", "reply", "draft"):
+        allowed = {"--to", "--body", "--body-file", "--attach"} | {
+            "send": {"--subject", "--application", "--by"},
+            "draft": {"--subject", "--reply-to-id"},
+            "reply": {"--approved", "--draft-hash"},
+        }[cmd]
+        if any(k not in allowed or (k != "--attach" and len(v) > 1) for k, v in opt.items()):
+            out({"error": f"unknown or duplicate option for {cmd}"}, 2)
+        if body is None or not body.strip() or ("--body-file" in opt and "--body" in opt) or len(pos) != int(cmd == "reply"):
+            out({"error": "provide one nonempty --body or --body-file and a message ID for replies only"}, 2)
+        attachments = opt.get("--attach", [])
+        if cmd == "send":
+            if not (one("--to") and one("--subject")) or "--reply-to-id" in opt:
+                out({"error": "send requires a new message with --to and --subject"}, 2)
+            if re.match(r"\s*(re|fwd?|fw)\s*:", one("--subject"), re.I):
+                out({"error": "send is for NEW messages only; use reply ID ... --approved"}, 2)
+            out(send_message(one("--to"), one("--subject"), body, attachments, cfg=cfg,
+                             application=one("--application"), worker=one("--by")))
+        if cmd == "reply":
+            if not ((one("--approved") or "").strip() and one("--to") and one("--draft-hash")):
+                out({"error": "reply needs --to, --draft-hash and the owner's approval words in --approved"}, 2)
+            with imap(cfg) as b:
+                out(approved_reply(b, pos[0], one("--to"), body, attachments, one("--draft-hash")))
         with imap(cfg) as b:
-            orig = b.message(pos[0])[2]
-        subj = hdr(orig, "Subject") if re.match(r"\s*re\s*:", hdr(orig, "Subject"), re.I) else "Re: " + hdr(orig, "Subject")
-        quoted = "\n".join("> " + l for l in text_of(orig)[0][:3000].splitlines())
-        full = f"{body.rstrip()}\n\nOn {hdr(orig, 'Date')}, {hdr(orig, 'From')} wrote:\n{quoted}\n"
-        res = send_message(hdr(orig, "Reply-To") or hdr(orig, "From"), subj, full, opt.get("--attach", []), reply_to_id=pos[0], cfg=cfg)
-        if os.path.isfile("JOURNAL.md"):
-            with open("JOURNAL.md", "a", encoding="utf-8") as f:
-                f.write(f"{time.strftime('%Y-%m-%d %H:%M', time.gmtime())} REPLY {pos[0]} approved: {approved}\n")
-            res["journal"] = True
-        out(res)
+            digest = None
+            if one("--reply-to-id"):
+                if one("--to") or one("--subject"):
+                    out({"error": "a reply draft derives its recipient and subject from the original message"}, 2)
+                msg, digest = reply_draft(b, one("--reply-to-id"), body, attachments)
+            else:
+                if not one("--subject"):
+                    out({"error": "draft needs --to and --subject, or --reply-to-id"}, 2)
+                msg = build(cfg, recipient(one("--to")), one("--subject"), body, attachments)
+            out({"draft": True, "id": b.append("Drafts", msg, "(\\Draft \\Seen)"), "to": msg["To"], "subject": msg["Subject"],
+                 "message_id": msg["Message-ID"], "draft_hash": digest})
     with imap(cfg) as b:
         if cmd == "check" and isinstance(b, Api):
-            res = {"ok": True, "backend": "api", "user": cfg["MAIL_USER"], "account": b.req("GET", "profile")["emailAddress"],
+            res = {"ok": True, "backend": "api", "user": cfg["MAIL_USER"], "account": cfg["MAIL_USER"],
                    "api": b.where, "refresh_token_length": len(cfg["MAIL_GOOGLE_REFRESH_TOKEN"]), "gmail": True,
                    "labels": len(b.folders), "special": b.specials()}
-            if res["account"].lower() != res["user"].lower():
-                res["warning"] = "MAIL_USER differs from the signed-in Google account; mail is sent from " + res["account"]
             out(res)
         if cmd == "check":
             res = {"ok": True, "backend": "imap", "user": cfg["MAIL_USER"], "password_length": len(cfg["MAIL_APP_PASSWORD"]), "imap": b.where,
@@ -1191,29 +1381,27 @@ def main(argv):
                 res["smtp"] = "ok"
             except Exception as e:
                 res["smtp"] = "failed: " + scrub(str(e), cfg)[:200]
-            out(res)
+                res["ok"] = False
+            out(res, 0 if res["ok"] else 1)
         if cmd == "search" and pos:
             res = b.search(pos[0], int(one("--max", 20)))
+            for row in res:
+                row["subject"] = shorten(row["subject"])
             out({"count": len(res), "more": b.more, "messages": [brief(s) for s in res] if "--brief" in opt else res})
-        if cmd == "sweep":  # a listing to triage, not a decision: open anything unclear with show
-            since = since_of(one("--since", "3d"))
-            query = (f"in:anywhere newer_than:{max(1, -(-int(time.time() - since) // 3600))}h -in:sent -in:drafts -in:trash"
-                     + ("" if "--all" in opt else " -label:autopilot/seen"))
-            res = [s for s in b.search(query, int(one("--max", 100))) if when_of(s) >= since]
-            out({"since": datetime.fromtimestamp(since).astimezone().isoformat(timespec="minutes"), "count": len(res),
-                 "more": b.more, "messages": [brief(s, classify(s)) for s in res]})
+        if cmd == "sweep":
+            since = since_of(one("--since")) if one("--since") else sweep_floor(cfg["MAIL_USER"])
+            out(sweep(b, since, int(one("--max", 100)), "--all" in opt))
         if cmd == "show" and pos:
             res = [b.show(i, int(one("--chars", 4000)), "--full-links" in opt) for i in pos]
             out(res[0] if len(res) == 1 else {"count": len(res), "messages": res})
         if cmd == "codes":  # all folders (codes land in Spam too); --to keeps one helper to its own alias
             mins, alias = int(one("--minutes", 30)), (one("--to") or "").lower()
-            query = f"in:anywhere newer_than:{max(1, -(-mins // 60))}h" + "".join(f" {k}:{one('--' + k)}" for k in ("to", "from") if one("--" + k))
+            query = f"in:anywhere after:{int(time.time() - mins * 60)}" + "".join(f" {k}:{one('--' + k)}" for k in ("to", "from") if one("--" + k))
             res = []
             for s in b.search(query, 30):
-                if when_of(s) < time.time() - mins * 60:
-                    continue
                 d = b.show(s["id"], 20000, full_links=True)
-                if alias and alias not in " ".join((d["to"], d["cc"], d.get("delivered_to", ""))).lower():
+                rcpts = getaddresses([h for h in (d["to"], d["cc"], d.get("delivered_to")) if h])
+                if alias and alias not in {addr.lower() for _, addr in rcpts}:
                     continue
                 links = [x["url"] for x in d["links"] if LINK_HINT.search(x["url"] + " " + x["text"])][:5]
                 if d["codes"] or links:
@@ -1225,10 +1413,17 @@ def main(argv):
             for i, p in enumerate(atts_of(b.message(pos[0])[2])):
                 data = p.get_payload(decode=True) or b""
                 name = re.sub(r"[^\w.\- ()–]+", "_", os.path.basename(p.get_filename() or f"part{i}")).strip(" .") or f"part{i}"
-                path, n = os.path.join(outdir, name), 1
-                while os.path.exists(path):
-                    path, n = os.path.join(outdir, f"{os.path.splitext(name)[0]}-{n}{os.path.splitext(name)[1]}"), n + 1
-                with open(path, "wb") as f:
+                stem, ext = os.path.splitext(name)
+                for n in range(10000):
+                    path = os.path.join(outdir, name if n == 0 else f"{stem}-{n}{ext}")
+                    try:
+                        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                        break
+                    except FileExistsError:
+                        continue
+                else:
+                    raise MailError("too many attachments with this name; use another --out directory")
+                with os.fdopen(fd, "wb") as f:
                     f.write(data)
                 saved.append({"index": i, "path": path, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()})
             out({"saved": saved})
@@ -1241,14 +1436,19 @@ def main(argv):
             b.ensure_label(pos[0])
             out({"label": pos[0], "created": not existed})
         if cmd == "label" and pos and (opt.get("--add") or opt.get("--remove")):
+            if any(l.strip().lower().lstrip("\\") in {"trash", "bin", "spam", "junk"} for l in opt.get("--add", [])):
+                out({"error": "use trash or spam so message protections are checked"}, 2)
             out({"labelled": [{"id": i, "now": b.label(i, opt.get("--add", []), opt.get("--remove", []))} for i in pos],
                  "added": opt.get("--add", []), "removed": opt.get("--remove", [])})
-        if cmd in ("trash", "spam") and pos and "--force" not in opt:
+        if cmd in ("trash", "spam", "delete") and pos and ("--force" not in opt or cmd == "delete"):
             for i in pos:
                 why = b.protected(i)
+                if not why:
+                    hint = classify(b.show(i, 400))
+                    if hint in {"ack", "interview", "assessment", "offer?", "rejection", "bounce"}:
+                        why = hint
                 if why:
-                    out({"error": f"refused: {i} is protected ({why}). Application, interview, offer and starred mail "
-                                  "is kept. Use --force only if the owner asked for this message to go."}, 2)
+                    out({"error": f"refused: {i} is protected ({why}). Keep it and review the classification."}, 2)
         if cmd in ("archive", "trash", "untrash", "spam", "read", "unread", "star", "unstar") and pos:
             out({"action": cmd, "done": [{"id": i, "now": b.act(cmd, i)} for i in pos]})
         if cmd == "delete" and pos:
@@ -1258,15 +1458,6 @@ def main(argv):
         if cmd == "bounces":
             res = b.bounces(int(one("--hours", 72)))
             out({"count": len(res), "bounces": res})
-        if cmd == "draft":
-            orig = b.message(one("--reply-to-id"))[2] if one("--reply-to-id") else None
-            to = opt.get("--to") or ([hdr(orig, "Reply-To") or hdr(orig, "From")] if orig is not None else None)
-            subj = one("--subject") or ("Re: " + re.sub(r"^\s*re\s*:\s*", "", hdr(orig, "Subject"), flags=re.I) if orig is not None else None)
-            if not (to and subj and body is not None):
-                out({"error": "draft needs --to, --subject (or --reply-to-id) and --body or --body-file"}, 2)
-            msg = build(cfg, to, subj, body, opt.get("--attach", []), opt.get("--cc"), orig)
-            out({"draft": True, "id": b.append("Drafts", msg, "(\\Draft \\Seen)"), "to": msg["To"], "subject": subj,
-                 "message_id": msg["Message-ID"]})
     print(__doc__)
     sys.exit(2)
 

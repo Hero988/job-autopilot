@@ -10,12 +10,12 @@ password only inside the share URL (which goes to the owner in chat, never into 
 
   python3 browser.py start                 start Xvfb + Chrome if not running (idempotent, detached)
   python3 browser.py status                running?, tabs, Chrome start time, restarts, share + expiry
-  python3 browser.py tabs                  list tabs: id, title, url (no query string)
+  python3 browser.py tabs                  list tabs: id and origin only
   python3 browser.py close ID [ID..]       close tabs by id
   python3 browser.py close --all           close every tab, leaving one about:blank
   python3 browser.py stop                  stop share, Chrome (gracefully), window manager, Xvfb
   python3 browser.py share [--minutes 60]  remote view+control link (noVNC over a cloudflared quick
-                                           tunnel); auto-unshares after --minutes; same link if active
+                                           tunnel); expires in 1-60 min; link printed only once
   python3 browser.py unshare               stop x11vnc, websockify, cloudflared (also strays of ours)
 
 Env: JOBS_DISPLAY (:77) JOBS_CDP_PORT (9333) JOBS_VNC_PORT (5977) JOBS_WS_PORT (6077)
@@ -33,7 +33,7 @@ Python helpers (agent code):
   Disconnect with b.close() (disconnects only; Chrome keeps running). Close only your own tabs.
 """
 import contextlib, fcntl, io, json, os, re, secrets, shutil, signal, socket, string, subprocess, sys, tarfile, time
-import urllib.error, urllib.request
+import urllib.error, urllib.parse, urllib.request
 
 STATE = os.path.abspath(os.path.expanduser(os.environ.get("JOBS_STATE_DIR") or "~/.local/state/job-autopilot"))
 PROFILE, LOGS = os.path.join(STATE, "chrome-profile"), os.path.join(STATE, "logs")
@@ -80,6 +80,16 @@ def private(path, text):
         f.write(text)
 
 
+@contextlib.contextmanager
+def locked(name):
+    """Serialize lifecycle changes. When both locks are needed, always take share first."""
+    os.makedirs(STATE, mode=0o700, exist_ok=True)
+    os.chmod(STATE, 0o700)
+    with open(os.path.join(STATE, name + ".lock"), "a") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        yield
+
+
 def save(path, obj):
     private(path + ".tmp", json.dumps(obj, indent=2))
     os.replace(path + ".tmp", path)
@@ -113,6 +123,49 @@ def alive(pid, name):
     return state != "Z" and name.encode() in cmd
 
 
+def args_of(pid):
+    try:
+        if not pid or int(pid) <= 0 or os.stat(f"/proc/{int(pid)}").st_uid != os.getuid():
+            return []
+        with open(f"/proc/{int(pid)}/cmdline", "rb") as f:
+            return os.fsdecode(f.read()).rstrip("\0").split("\0")
+    except (OSError, ValueError, TypeError):
+        return []
+
+
+def owns_port(pid, port):
+    """Check that the process holds the actual loopback listener before trusting it."""
+    try:
+        with open("/proc/net/tcp") as f:
+            listeners = {"socket:[" + fields[9] + "]" for fields in map(str.split, f)
+                         if fields[1] == f"0100007F:{port:04X}" and fields[3] == "0A"}
+        if not listeners:
+            return False
+        path = f"/proc/{int(pid)}/fd"
+        for fd in os.listdir(path):
+            with contextlib.suppress(OSError):
+                if os.readlink(os.path.join(path, fd)) in listeners:
+                    return True
+    except (OSError, ValueError, TypeError):
+        pass
+    return False
+
+
+def chrome_flag(pid, flag):
+    # Chromium on Linux may flatten its command line into one process title.
+    args = args_of(pid)
+    return flag in args or (len(args) == 1 and f" {flag} " in f" {args[0]} ")
+
+
+def our_chrome(pid):
+    return chrome_flag(pid, f"--user-data-dir={PROFILE}") and alive(pid, "chrom")
+
+
+def our_display(st):
+    argv = args_of(st.get("xvfb_pid"))
+    return len(argv) >= 2 and os.path.basename(argv[0]) == "Xvfb" and argv[1] == DISPLAY
+
+
 def proc_start(pid):
     """Start time (epoch) of a running process, from /proc; None if unknown."""
     try:
@@ -128,9 +181,10 @@ def proc_start(pid):
 def kill(pid, name, wait=10):
     if pid == os.getpid() or not alive(pid, name):
         return False
-    os.kill(pid, signal.SIGTERM)  # Chrome treats SIGTERM as a normal quit (profile saved)
-    if not until(lambda: not alive(pid, name), wait, 0.2):
-        os.kill(pid, signal.SIGKILL)
+    with contextlib.suppress(ProcessLookupError):
+        os.kill(pid, signal.SIGTERM)  # Chrome treats SIGTERM as a normal quit (profile saved)
+        if not until(lambda: not alive(pid, name), wait, 0.2):
+            os.kill(pid, signal.SIGKILL)
     return True
 
 
@@ -143,9 +197,9 @@ def spawn(args, log, mode="ab", env=None):
 
 
 def until(check, timeout, step=0.3):
-    end = time.time() + timeout
+    end = time.monotonic() + timeout
     while not check():
-        if time.time() > end:
+        if time.monotonic() > end:
             return False
         time.sleep(step)
     return True
@@ -164,8 +218,11 @@ def reach(addr):
 
 
 def http(path, method="GET", timeout=3):
+    if not owns_cdp():
+        raise Fail(f"No verified Chrome for this profile on CDP port {PORT}; run browser.py start")
     try:
-        with urllib.request.urlopen(urllib.request.Request(CDP + path, method=method), timeout=timeout) as r:
+        local = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with local.open(urllib.request.Request(CDP + path, method=method), timeout=timeout) as r:
             raw = r.read()
     except urllib.error.HTTPError:
         raise
@@ -197,15 +254,33 @@ def lock_pid():
     return int(pid) if host == socket.gethostname() and pid.isdigit() else -1
 
 
+def owns_cdp():
+    pid = lock_pid()
+    return our_chrome(pid) and chrome_flag(pid, f"--remote-debugging-port={PORT}") and owns_port(pid, PORT)
+
+
 def start():
+    with locked("browser"):
+        return _start()
+
+
+def _start():
     st, launched = load(BJSON), None
     if not cdp_ok():
+        if reach(PORT) and not owns_cdp():
+            raise Fail(f"CDP port {PORT} belongs to another process; choose an unused JOBS_CDP_PORT")
+        if lock_pid() == -1:
+            raise Fail("Another host owns this Chrome profile; its lock was left intact")
         os.makedirs(LOGS, mode=0o700, exist_ok=True)
         os.chmod(STATE, 0o700), os.chmod(LOGS, 0o700)
         env = dict({k: v for k, v in os.environ.items() if k != "WAYLAND_DISPLAY"}, DISPLAY=DISPLAY)
-        if not reach(XSOCK):
+        if reach(XSOCK):
+            if not our_display(st):
+                raise Fail(f"Display {DISPLAY} belongs to another session; choose an unused JOBS_DISPLAY")
+        else:
             st["xvfb_pid"] = spawn(["Xvfb", DISPLAY, "-screen", "0", f"{W}x{H}x24", "-nolisten", "tcp"], "xvfb.log")
-            if not until(lambda: reach(XSOCK), 10):
+            save(BJSON, st)
+            if not until(lambda: reach(XSOCK), 10) or not our_display(st):
                 raise Fail(f"Xvfb did not start on {DISPLAY}; see {LOGS}/xvfb.log")
         if alive(st.get("xvfb_pid"), "Xvfb") and not alive(st.get("wm_pid"), "openbox") and tool("openbox"):
             private(os.path.join(STATE, "openbox-rc.xml"), OPENBOX_RC)
@@ -213,7 +288,7 @@ def start():
                                  "openbox.log", env=env)
         save(BJSON, st)  # so stop can clean up even if the Chrome launch below fails
         pid = lock_pid()
-        if pid > 0 and alive(pid, "chrom"):  # running (maybe still starting) on our profile
+        if our_chrome(pid):  # running (maybe still starting) on our profile
             if not until(cdp_ok, 15):
                 raise Fail(f"Chrome pid {pid} holds the profile but CDP port {PORT} does not answer; run stop")
         else:  # no lock, or a stale one left by a crash: clear it, then launch
@@ -230,6 +305,7 @@ def start():
                                "--disable-backgrounding-occluded-windows",
                                "--keep-alive-for-test",  # closing the last tab or window must not quit Chrome
                                "--restore-last-session" if unclean else "about:blank"], "chrome.log", env=env)
+            save(BJSON, st)
             if not until(cdp_ok, 30):
                 raise Fail(f"Chrome did not open CDP on {PORT}; see {LOGS}/chrome.log")
             st["started"], launched = iso(time.time()), ("restarted" if unclean else "new")
@@ -242,7 +318,7 @@ def start():
         res["launched"] = launched
         res["note"] = ("Chrome had stopped unexpectedly and was started again with its last tabs reopened under NEW "
                        "ids (forms may be empty). Saved tab ids are void: find your tab again, and if you had "
-                       "clicked Submit, look for proof before redoing it." if unclean else
+                       "clicked Submit, reconcile the outcome without clicking again." if unclean else
                        "Chrome was not running; started a new one (no tabs).")
         print("browser.py: " + res["note"], file=sys.stderr)
     return res
@@ -250,12 +326,12 @@ def start():
 
 def share_alive(sh):
     return bool(sh) and time.time() < sh.get("expires_ts", 0) and all(
-        alive(sh.get(k), n) for k, n in SHARE_PROCS[1:])
+        alive(sh.get(k), n) for k, n in SHARE_PROCS)
 
 
 def status():
     st, sh, up = load(BJSON), load(SJSON), cdp_ok()
-    on, pid = share_alive(sh), (lock_pid() if lock_pid() > 0 else st.get("pid"))
+    on, pid = ready(sh), (lock_pid() if lock_pid() > 0 else st.get("pid"))
     t = proc_start(pid) if up and alive(pid, "chrom") else None
     return {"running": up, "cdp": CDP, "display": DISPLAY, "pid": pid if up else None,
             "started": iso(t) if t else (st.get("started") if up else None), "tabs": len(pages()) if up else 0,
@@ -279,12 +355,20 @@ def close(ids, all_tabs=False):
 
 
 def stop():
+    with locked("share"), locked("browser"):
+        return _stop()
+
+
+def _stop():
     st = load(BJSON)
-    stopped = unshare()["stopped"]
+    stopped = _unshare()["stopped"]
     for pid in {st.get("pid"), lock_pid()}:
-        if pid and pid > 0 and kill(pid, "chrom", 15):
+        if our_chrome(pid) and kill(pid, "chrom", 15):
             stopped.append("chrome")
-    stopped += [n for k, n in (("wm_pid", "openbox"), ("xvfb_pid", "Xvfb")) if kill(st.get(k), n)]
+    if os.path.join(STATE, "openbox-rc.xml") in args_of(st.get("wm_pid")) and kill(st["wm_pid"], "openbox"):
+        stopped.append("openbox")
+    if our_display(st) and kill(st["xvfb_pid"], "Xvfb"):
+        stopped.append("Xvfb")
     rm(BJSON)
     return {"stopped": stopped, "running": cdp_ok()}
 
@@ -319,25 +403,28 @@ def tunnel_url(pid):
 
 
 def share(minutes):
-    """One share at a time: a second call waits for the first and returns its link."""
-    os.makedirs(STATE, mode=0o700, exist_ok=True)
-    with os.fdopen(os.open(os.path.join(STATE, "share.lock"), os.O_WRONLY | os.O_CREAT, 0o600), "w") as lk:
-        try:
-            fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            print("browser.py: another share call is creating the link; waiting for it", file=sys.stderr)
-            fcntl.flock(lk, fcntl.LOCK_EX)
+    if type(minutes) is not int or not 1 <= minutes <= 60:
+        raise Fail("--minutes must be a whole number between 1 and 60")
+    with locked("share"):
         return _share(minutes)
+
+
+def ready(sh):
+    return bool(sh.get("ready") or sh.get("url")) and share_alive(sh)
 
 
 def _share(minutes):
     sh = load(SJSON)
-    if share_alive(sh):
-        return {"url": sh["url"], "expires": sh["expires"], "note": "already shared; unshare first for a new expiry"}
-    unshare()
+    if ready(sh) and sh.get("share_id"):
+        return {"active": True, "expires": sh["expires"],
+                "note": "The link was shown once. If lost, unshare then share to get a new link."}
+    _unshare()
     start()
+    if not our_display(load(BJSON)):
+        raise Fail("Refusing to share a display not started by this browser helper")
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # campaign folder
-    exe = {"x11vnc": tool("x11vnc"), "cloudflared": tool("cloudflared", "~/.local/bin/cloudflared"),
+    exe = {"timeout": tool("timeout"), "x11vnc": tool("x11vnc"),
+           "cloudflared": tool("cloudflared", "~/.local/bin/cloudflared"),
            "websockify": tool("websockify", ".venv/bin/websockify", os.path.join(root, ".venv/bin/websockify"))}
     if not all(exe.values()):
         raise Fail(f"Not installed: {[k for k, v in exe.items() if not v]} (run scripts/setup.sh); no remote view")
@@ -346,86 +433,123 @@ def _share(minutes):
             raise Fail(f"Port {p} is already in use by another program")
     web = novnc_dir()
     pw = "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(8))  # VNC max is 8
-    private(PWFILE, pw + "\n")  # x11vnc deletes it after reading ("rm:")
-    sh = {"started": iso(time.time())}
-    save(SJSON, sh)  # saved now and after every spawn, so unshare can stop what an interrupted call started
+    sh = {"started": iso(time.time()), "share_id": secrets.token_hex(16)}
+    save(SJSON, sh)
     try:
+        # Arm cleanup before starting any services. During setup the watchdog waits for the share lock.
+        sh["watchdog"] = spawn([sys.executable, os.path.abspath(__file__), "_watchdog", sh["share_id"]],
+                               "watchdog.log")
+        save(SJSON, sh)
+        private(PWFILE, pw + "\n")  # x11vnc deletes it after reading ("rm:")
         sh["x11vnc"] = spawn([exe["x11vnc"], "-display", DISPLAY, "-rfbport", str(VNC), "-localhost", "-passwdfile",
                               "rm:" + PWFILE, "-shared", "-forever", "-noxdamage", "-quiet"], "x11vnc.log")
         save(SJSON, sh)
-        if not until(lambda: reach(VNC), 15):
+        if not until(lambda: owns_port(sh["x11vnc"], VNC), 15):
             raise Fail(f"x11vnc did not start; see {LOGS}/x11vnc.log")
         sh["websockify"] = spawn([exe["websockify"], "--web", web, f"127.0.0.1:{WS}", f"127.0.0.1:{VNC}"],
-                                 "websockify.log")
+                                 "websockify.log", env=dict(os.environ, JOBS_SHARE_STATE=STATE))
         save(SJSON, sh)
-        if not until(lambda: reach(WS), 15):
+        if not until(lambda: owns_port(sh["websockify"], WS), 15):
             raise Fail(f"websockify did not start; see {LOGS}/websockify.log")
         empty = os.path.join(STATE, "cloudflared-empty.yml")  # ignore any named-tunnel config on this machine
         private(empty, "")
-        sh["cloudflared"] = spawn([exe["cloudflared"], "tunnel", "--config", empty, "--no-autoupdate", "--url",
+        # A second, process-level limit closes the public tunnel even if the watchdog dies.
+        exp = time.time() + minutes * 60
+        sh.update(expires=iso(exp), expires_ts=exp)
+        sh["cloudflared"] = spawn([exe["timeout"], "--kill-after=3s", f"{minutes}m",
+                                   exe["cloudflared"], "tunnel", "--config", empty, "--no-autoupdate", "--url",
                                    f"http://127.0.0.1:{WS}"], "cloudflared.log", mode="wb")
         save(SJSON, sh)
         until(lambda: tunnel_url(sh["cloudflared"]) != "", 60, 0.5)
         base = tunnel_url(sh["cloudflared"])
         if not base:
             raise Fail(f"cloudflared gave no trycloudflare.com URL; see {LOGS}/cloudflared.log")
-        if not until(lambda: public_ok(base + "/vnc.html"), 120, 3):
+        if not until(lambda: not share_alive(sh) or public_ok(base + "/vnc.html"), 120, 3):
             raise Fail("The tunnel URL never served noVNC from the public side; try share again later")
+        if not share_alive(sh):
+            raise Fail("Share expired or stopped during setup; retry with a longer lifetime")
+        sh["ready"] = True
+        save(SJSON, sh)
+        # noVNC reads its password from the fragment, which is not sent to HTTP servers.
+        return {"url": f"{base}/vnc.html?autoconnect=1&resize=scale#password={pw}", "expires": sh["expires"]}
     except BaseException:
-        for k, n in SHARE_PROCS[1:]:
-            kill(sh.get(k), n)
-        rm(SJSON, PWFILE)
+        _unshare()
         raise
-    exp = time.time() + minutes * 60
-    sh.update(url=f"{base}/vnc.html?autoconnect=1&resize=scale&password={pw}", expires=iso(exp), expires_ts=exp)
-    save(SJSON, sh)
-    sh["watchdog"] = spawn([sys.executable, os.path.abspath(__file__), "_watchdog"], "watchdog.log")
-    save(SJSON, sh)
-    return {"url": sh["url"], "expires": sh["expires"]}
 
 
-def strays():
-    """(pid, name) of share processes of THIS state dir and these ports that share.json no longer lists (left by
-    an interrupted share). Matched on exact arguments, never on substrings, so nothing unrelated is touched."""
-    found, me = [], os.getuid()
-    for d in filter(str.isdigit, os.listdir("/proc")):
+def share_process(pid):
+    """Match our argument paths, including orphans that never made it into share.json."""
+    argv = args_of(pid)
+    if not argv:
+        return None
+    names = [os.path.basename(a) for a in argv[:2]]
+    pairs = set(zip(argv, argv[1:]))
+    if (names[0] in ("cloudflared", "timeout") and
+            ("--config", os.path.join(STATE, "cloudflared-empty.yml")) in pairs):
+        return "cloudflared"
+    if names[0] == "x11vnc" and ("-passwdfile", "rm:" + PWFILE) in pairs:
+        return "x11vnc"
+    if "websockify" in names and (f"127.0.0.1:{WS}", f"127.0.0.1:{VNC}") in pairs:
+        # Ports alone could belong to an unrelated service.
         try:
-            if os.stat(f"/proc/{d}").st_uid != me:
-                continue
-            with open(f"/proc/{d}/cmdline", "rb") as f:
-                argv = f.read().decode(errors="replace").split("\0")
+            with open(f"/proc/{pid}/environ", "rb") as env:
+                if os.fsencode("JOBS_SHARE_STATE=" + STATE) in env.read().split(b"\0"):
+                    return "websockify"
         except OSError:
-            continue
-        names = [os.path.basename(a) for a in argv[:2]]  # websockify may run as "python3 .../websockify"
-        pairs = set(zip(argv, argv[1:]))
-        if "cloudflared" == names[0] and ("--config", os.path.join(STATE, "cloudflared-empty.yml")) in pairs:
-            found.append((int(d), "cloudflared"))
-        elif "x11vnc" == names[0] and {("-display", DISPLAY), ("-rfbport", str(VNC))} <= pairs:
-            found.append((int(d), "x11vnc"))
-        elif "websockify" in names and (f"127.0.0.1:{WS}", f"127.0.0.1:{VNC}") in pairs:
-            found.append((int(d), "websockify"))
-    return found
+            pass
+    return None
 
 
 def unshare():
+    with locked("share"):
+        return _unshare()
+
+
+def _unshare():
     sh = load(SJSON)
-    stopped = [k for k, n in SHARE_PROCS if kill(sh.get(k), n)]
-    stopped += [f"stray {n}" for pid, n in strays() if kill(pid, n)]
+    stopped = []
+    pid = sh.get("watchdog")
+    args = args_of(pid)
+    if "_watchdog" in args and ("share_id" not in sh or sh["share_id"] in args) and kill(pid, "_watchdog"):
+        stopped.append("watchdog")
+    for key, name in SHARE_PROCS[1:]:
+        pid = sh.get(key)
+        legacy = key == "websockify" and "share_id" not in sh and f"127.0.0.1:{WS}" in args_of(pid)
+        if (share_process(pid) == name or legacy) and kill(pid, name, 4):
+            stopped.append(key)
+    for d in filter(str.isdigit, os.listdir("/proc")):
+        name = share_process(int(d))
+        if name and kill(int(d), name, 4):
+            stopped.append("stray " + name)
     rm(SJSON, PWFILE)
     return {"unshared": True, "stopped": stopped}
 
 
-def watchdog():
-    """Detached: unshare at expiry, or when any share process dies."""
-    started = load(SJSON).get("started")
-    while load(SJSON).get("started") == started:  # stop watching if a newer share replaced ours
-        if not share_alive(load(SJSON)):
-            unshare()
-            return
-        time.sleep(10)
+def watchdog(share_id):
+    """Recheck the random ID under the lock so an old timer can never end a new share."""
+    while True:
+        with locked("share"):
+            sh = load(SJSON)
+            if sh.get("share_id") != share_id:
+                return
+            if not ready(sh) or not our_display(load(BJSON)) or not owns_cdp():
+                _unshare()
+                return
+        time.sleep(max(0.1, min(5, sh["expires_ts"] - time.time())))
 
 
 # ---- Playwright helpers (Playwright is only imported by the caller) ----
+
+def tab_origin(url):
+    """An OAuth code, email address or session token can be in the path, userinfo, query or title."""
+    try:
+        p = urllib.parse.urlsplit(url)
+        if p.scheme in ("https", "http") and p.hostname:
+            return f"{p.scheme}://{p.hostname}"
+    except ValueError:
+        pass
+    return "(private)"
+
 
 def connect(playwright, timeout=30000):
     """(b, context) on the shared Chrome. Finish with b.close(): disconnects, Chrome stays up. timeout in ms;
@@ -438,7 +562,7 @@ def connect(playwright, timeout=30000):
         if "Timeout" not in type(e).__name__ and "Timeout" not in str(e):
             raise
         try:
-            tabs = "\n".join(f'  {t["id"]}  {t.get("title", "")[:60]!r}  {re.split(r"[?#]", t.get("url", ""))[0]}'
+            tabs = "\n".join(f'  {t["id"]}  {tab_origin(t.get("url", ""))}'
                              for t in pages())
         except Fail as f:
             tabs = "  (" + str(f) + ")"
@@ -517,17 +641,17 @@ def handoff_tab(context, url_or_page):
 def main(a):
     cmd = a[0] if a else None
     if cmd == "tabs":
-        out([{"id": t["id"], "title": t.get("title", "")[:100], "url": re.split(r"[?#]", t.get("url", ""))[0]}
+        out([{"id": t["id"], "url": tab_origin(t.get("url", ""))}
              for t in pages()])
     if cmd == "close" and len(a) > 1:
         out(close([x for x in a[1:] if x != "--all"], "--all" in a))
     if cmd == "share":
         m = (a[a.index("--minutes") + 1] if "--minutes" in a[:-1] else "") if "--minutes" in a else "60"
-        if not m.isdigit() or int(m) < 1:
-            out({"error": "--minutes must be a positive whole number"}, 2)
+        if not re.fullmatch(r"[0-9]{1,2}", m) or not 1 <= int(m) <= 60:
+            out({"error": "--minutes must be a whole number between 1 and 60"}, 2)
         out(share(int(m)))
-    if cmd == "_watchdog":
-        sys.exit(watchdog())
+    if cmd == "_watchdog" and len(a) == 2:
+        sys.exit(watchdog(a[1]))
     if cmd in ("start", "status", "stop", "unshare"):
         out(globals()[cmd]())
     print(__doc__)

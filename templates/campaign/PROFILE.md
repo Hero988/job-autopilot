@@ -1,12 +1,8 @@
 # Candidate profile
 
-<!-- Facts about the owner that hold for ANY job, organised by the question forms ask. One line each:
-`- Question: answer (source, YYYY-MM-DD)`, source = CV, owner, or "derived from CV". An answer covers every
-employer and every form unless its line says otherwise. No application IDs, no campaign events (asks,
-approvals for one site, stop or resume orders, requests for files). Search steering (scope, remote or
-hybrid, commute, office days, travel) goes in TARGET.md "Owner instructions". Blank = unknown: the first
-run asks every blank here that forms commonly need in ONE batch; never guess. Only this file is copied to
-~/.config/job-autopilot/PROFILE.md (mode 600) for future campaigns. -->
+<!-- Fill from verified evidence. Keep one answer per line with its source, date and scope.
+Blank means unknown. Ask when needed. Separate employer-specific facts and permissions from
+reusable ones. Keep steering in TARGET.md and never copy private facts between candidates. -->
 
 ## Identity and contact
 - Title (Mr, Ms, Mrs, Mx, Dr): 
@@ -68,7 +64,7 @@ run asks every blank here that forms commonly need in ONE batch; never guess. On
 - Smartphone (operating system): 
 - Quiet private room to work in: 
 
-## Declarations (each answer applies to every employer)
+## Declarations (record scope and exceptions)
 - Unspent criminal convictions or cautions: 
 - Pending court action or investigation: 
 - CCJs, bankruptcy, IVA or other debt arrangements: 
@@ -81,9 +77,10 @@ run asks every blank here that forms commonly need in ONE batch; never guess. On
 - Disability, health condition, or adjustments needed for interviews: 
 - Diversity and monitoring questions: "Prefer not to say", unless answered here
 
-## Standing permissions (asked once in the first-run batch; each yes covers every site)
-- Accept a site's standard terms, privacy consent, accuracy declaration and background-check consent needed to apply: 
-- Retitle the CV per job (headline or target-role line and one profile sentence only): 
+## Permissions (follow the goal and record only the scope granted)
+- Accept a site's standard terms and necessary privacy notices:
+- Required accuracy declarations and background checks (record separately):
+- Per-role CV tailoring instructions:
 - Optional marketing or talent-pool emails: decline (default)
 
 ## Owner-approved wording (reusable; the owner's own or approved text)

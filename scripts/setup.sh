@@ -2,18 +2,22 @@
 # setup.sh - prepare this machine and the current folder for a job-search campaign. Safe to re-run.
 #
 #   bash .autopilot/scripts/setup.sh          set up the campaign folder (the current directory) and check the machine
+#   bash .autopilot/scripts/setup.sh [--offline] --cv PATH --target "job preferences"
 #   bash .autopilot/scripts/setup.sh mail     enter the mailbox address and Gmail app password (asked privately)
 #   bash .autopilot/scripts/setup.sh google [CLIENT.json] [--skip-to N]
 #                                             no App passwords on the account? sign in to the Gmail API instead (guided)
 #
 # The campaign folder gets the templates (never overwriting your files), cv/ letters/ evidence/ next-steps/ work/
-# secrets/, and a Python venv (.venv) with Playwright, websockify, BeautifulSoup and PyMuPDF. Machine-wide config
+# secrets/, and a Python venv (.venv) with the packages in requirements.txt. Machine-wide config
 # lives in ~/.config/job-autopilot/ (never in git): mail.env, jobs.env (optional job-API keys), PROFILE.md.
 set -u
+umask 077
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CONF="$HOME/.config/job-autopilot"
 MAILENV="${JOBS_MAIL_ENV:-$CONF/mail.env}"
-mkdir -p "$CONF" && chmod 700 "$CONF"
+if [ "${1:-}" != "--offline" ]; then
+  mkdir -p "$CONF" && chmod 700 "$CONF" || exit 1
+fi
 
 ok()   { printf '  OK      %s\n' "$*"; }
 miss() { printf '  MISSING %s\n' "$*"; MISSING=1; }
@@ -24,10 +28,11 @@ if [ "${1:-}" = "mail" ]; then
   echo "App passwords), not your normal password. App passwords need 2-Step Verification turned on. If the page says"
   echo "\"The setting you are looking for is not available for your account\", press Ctrl-C and run instead:"
   echo "  bash $REPO/scripts/setup.sh google"
-  cur_user="$(grep -s '^MAIL_USER=' "$MAILENV" | cut -d= -f2-)"
+  cur_user="$(grep -s '^MAIL_USER=' "$MAILENV" | cut -d= -f2- || true)"
   read -r -p "Gmail address${cur_user:+ [$cur_user]}: " user
   user="${user:-$cur_user}"
   read -r -s -p "App password (16 letters, hidden): " pw; echo
+  if [ -z "$user" ] || [ -z "$pw" ]; then echo "Missing address or password. Nothing changed."; exit 2; fi
   umask 077
   cat > "$MAILENV" <<EOF
 # job-autopilot mailbox. Never commit or print this file.
@@ -43,10 +48,15 @@ fi
 if [ "${1:-}" = "google" ]; then
   shift; json=""; from=1
   while [ $# -gt 0 ]; do
-    case "$1" in --skip-to) from="${2:-1}"; shift 2 ;; *) json="$1"; from=7; shift ;; esac
+    case "$1" in
+      --skip-to)
+        [[ "${2:-}" =~ ^[1-8]$ ]] || { echo "Use --skip-to N with N from 1 to 8"; exit 2; }
+        from="$2"; shift 2 ;;
+      *) json="$1"; from=7; shift ;;
+    esac
   done
   G="https://console.cloud.google.com"
-  cur_user="$(grep -s '^MAIL_USER=' "$MAILENV" | cut -d= -f2-)"
+  cur_user="$(grep -s '^MAIL_USER=' "$MAILENV" | cut -d= -f2- || true)"
   STEP=(""
     "Sign in to Google Cloud with the job mailbox account${cur_user:+ ($cur_user)}: $G/"
     "Create a project named job-autopilot: $G/projectcreate"
@@ -86,7 +96,7 @@ if [ "${1:-}" = "google" ]; then
   fi
   json="${json/#\~/$HOME}"
   if [ -z "$json" ]; then
-    saved="$(grep -s '^MAIL_GOOGLE_CLIENT_ID=..*' "$MAILENV")"
+    saved="$(grep -s '^MAIL_GOOGLE_CLIENT_ID=..*' "$MAILENV" || true)"
     read -r -p "    Client ID${saved:+ (Enter keeps the saved one)}: " cid
     if [ -n "$cid" ]; then
       read -r -s -p "    Client secret (hidden): " csec; echo
@@ -103,7 +113,7 @@ if [ "${1:-}" = "google" ]; then
   fi
   printf '\n8/8  Sign in as the job mailbox and allow full Gmail access.\n'
   if python3 "$REPO/scripts/mail.py" auth ${json:+"$json"} && python3 "$REPO/scripts/mail.py" check; then
-    echo "SUCCESS: the agent can manage $(grep '^MAIL_USER=' "$MAILENV" | cut -d= -f2-) through the Gmail API. Nothing else to do."
+    echo "SUCCESS: the agent can manage $(grep '^MAIL_USER=' "$MAILENV" | cut -d= -f2- || true) through the Gmail API. Nothing else to do."
   else
     echo "FAILED: see the error above. Fix that step (type 'help' at it), then run: bash $REPO/scripts/setup.sh google --skip-to 7"
     exit 1
@@ -111,28 +121,40 @@ if [ "${1:-}" = "google" ]; then
   exit 0
 fi
 
+# --offline only scaffolds a local folder (no account access, installs or network).
+if [ "$#" -gt 0 ] && [ "$1" != "--offline" ] && [ "$1" != "--cv" ]; then
+  echo "Usage: setup.sh [--offline] [--cv PATH --target TEXT] | mail | google"; exit 2
+fi
 echo "== Campaign folder: $PWD"
 if [ "$PWD" = "$REPO" ]; then echo "Run this from your campaign folder, not from the repo itself."; exit 2; fi
-for f in AGENTS.md CLAUDE.md STATE.md JOURNAL.md TARGET.md PROFILE.md OWNER.md applications.csv; do
-  [ -e "$f" ] || [ ! -e "$REPO/templates/campaign/$f" ] || { cp "$REPO/templates/campaign/$f" "$f" && ok "created $f"; }
+set -e
+for f in AGENTS.md CLAUDE.md STATE.md JOURNAL.md TARGET.md PROFILE.md OWNER.md INBOX.md applications.csv; do
+  [ -e "$f" ] || { cp "$REPO/templates/campaign/$f" "$f" && ok "created $f"; }
 done
-[ -e .gitignore ] || cp "$REPO/templates/campaign/gitignore" .gitignore
-[ -e "$CONF/PROFILE.md" ] && chmod 600 "$CONF/PROFILE.md"
-if [ -s "$CONF/PROFILE.md" ] && cmp -s PROFILE.md "$REPO/templates/campaign/PROFILE.md"; then
-  cp "$CONF/PROFILE.md" PROFILE.md && ok "PROFILE.md filled from $CONF/PROFILE.md (earlier campaigns)"
+if [ -e .gitignore ]; then
+  while IFS= read -r rule; do
+    grep -Fxq -- "$rule" .gitignore || printf '\n%s\n' "$rule" >> .gitignore
+  done < "$REPO/templates/campaign/gitignore"
+else
+  cp "$REPO/templates/campaign/gitignore" .gitignore
 fi
-mkdir -p cv letters evidence next-steps work && mkdir -p -m 700 secrets && chmod 700 secrets
-
+mkdir -p cv letters evidence next-steps work secrets
+chmod 700 secrets work cv
+offline=false
+if [ "${1:-}" = "--offline" ]; then offline=true; shift; fi
+if [ "$#" -gt 0 ]; then python3 "$REPO/scripts/campaign.py" init "$@"; fi
+if $offline; then echo "Local files ready. Machine, dependencies and mailbox unchecked."; exit 0; fi
+if grep -Eq '^STATUS: (PAUSED|OFFER)( |$)' STATE.md; then
+  echo "Campaign stopped. Skipping installs and mailbox checks."; exit 0
+fi
+set +e
 echo "== Python packages (.venv)"
-# playwright drives the shared Chrome; websockify serves the noVNC share; beautifulsoup4 parses pages;
-# pymupdf retitles the CV per job (PyMuPDF is AGPL-3.0: installed locally, never bundled with this MIT repo).
-PKGS="playwright websockify beautifulsoup4 pymupdf"
 if [ ! -x .venv/bin/python ]; then python3 -m venv .venv || miss "python3 venv (apt install python3-venv)"; fi
 if [ -x .venv/bin/python ]; then
-  imports="import playwright, websockify, bs4, pymupdf"
-  .venv/bin/python -c "$imports" 2>/dev/null || .venv/bin/pip install -q $PKGS >/dev/null 2>&1
-  .venv/bin/python -c "$imports" 2>/dev/null && ok "$PKGS in .venv (Playwright uses system Chrome; no browser download)" \
-    || miss "python packages (.venv/bin/pip install $PKGS)"
+  .venv/bin/python -m pip install -q --disable-pip-version-check -r "$REPO/requirements.txt" &&
+    .venv/bin/python -c 'import playwright, websockify, bs4, pymupdf, docx, reportlab' &&
+    ok "Python packages in .venv (Playwright uses system Chrome)" ||
+    miss "Python packages (.venv/bin/python -m pip install -r $REPO/requirements.txt)"
 fi
 
 echo "== Machine tools"
@@ -162,16 +184,18 @@ if [ ! -s "$MAILENV" ]; then
   umask 077; printf '# job-autopilot mailbox. Fill in with: bash .autopilot/scripts/setup.sh mail (or setup.sh google)\nMAIL_USER=\nMAIL_APP_PASSWORD=\n' > "$MAILENV"
 fi
 if grep -q '^MAIL_GOOGLE_REFRESH_TOKEN=..*' "$MAILENV"; then
-  python3 "$REPO/scripts/mail.py" check >/dev/null 2>&1 && ok "mailbox works via the Gmail API ($(grep '^MAIL_USER=' "$MAILENV" | cut -d= -f2-))" \
+  python3 "$REPO/scripts/mail.py" check >/dev/null 2>&1 && ok "mailbox works via the Gmail API ($(grep '^MAIL_USER=' "$MAILENV" | cut -d= -f2- || true))" \
     || miss "mailbox Gmail API FAILED: see 'python3 $REPO/scripts/mail.py check'; the owner reruns: bash $REPO/scripts/setup.sh google --skip-to 7"
 elif grep -q '^MAIL_APP_PASSWORD=..*' "$MAILENV"; then
-  python3 "$REPO/scripts/mail.py" check >/dev/null 2>&1 && ok "mailbox login works ($(grep '^MAIL_USER=' "$MAILENV" | cut -d= -f2-))" \
+  python3 "$REPO/scripts/mail.py" check >/dev/null 2>&1 && ok "mailbox login works ($(grep '^MAIL_USER=' "$MAILENV" | cut -d= -f2- || true))" \
     || miss "mailbox login FAILED: check the app password with: bash $REPO/scripts/setup.sh mail"
 else
   miss "mailbox access: the owner runs 'bash $REPO/scripts/setup.sh mail' once in a terminal (Gmail App password),"
   echo "          or 'bash $REPO/scripts/setup.sh google' (Gmail API) if the account has no App passwords"
 fi
-[ -s "$CONF/PROFILE.md" ] || echo "  note: no $CONF/PROFILE.md yet (it is created as the campaign learns answers)"
+if [ -s "$CONF/PROFILE.md" ]; then
+  echo "  note: earlier profile available. Verify candidate identity before reusing facts."
+fi
 
 echo "== Job API keys (optional)"
 JOBSENV="$CONF/jobs.env"
