@@ -4,6 +4,9 @@ Give your agent a CV and describe the jobs you want. It finds openings, checks t
 rewrites the CV for each suitable vacancy, applies through one local browser or an advertised
 application address, tracks proof and manages your job mailbox until you receive an offer.
 
+**[New here? Read the plain-English guide](START-HERE.md)** for an example search, what you
+control, privacy considerations and how to try a sample before granting live access.
+
 **[Copy the start prompt](GOAL.md)** into a shell-capable agent in a fresh, private folder.
 Attach your CV and change the example job line. A reference vacancy and history are optional.
 The prompt authorizes real applications and standard application terms. Edit those permissions
@@ -55,7 +58,9 @@ bash .autopilot/scripts/setup.sh --cv "/path/to/CV.pdf" --target "Remote support
 
 PDF, DOCX and UTF-8 text are supported. For a scan the agent must verify the transcription.
 Use `setup.sh --offline` to create only local files without installing packages or checking mail.
-Re-running setup preserves the campaign and adds missing privacy rules to its gitignore.
+Keep this folder outside any shared or public repository. Setup tells Git to ignore the whole
+campaign by default, including uploaded files. This cannot protect already tracked files,
+forced commits or cloud backups. Share only the project link.
 
 A connected job mailbox can be reused. Otherwise sign in once when asked. Use
 `bash .autopilot/scripts/setup.sh mail` for a Gmail app password or
@@ -95,7 +100,10 @@ control of the logged-in browser until it expires. Send it privately and end it 
 ## Existing campaigns
 
 Upgrade between runs. Back up the campaign privately, including its original CV and local state.
-Fast-forward `.autopilot`, run `bash .autopilot/scripts/setup.sh --offline` and install the new
+Fast-forward `.autopilot` if possible. If you have an older clone with different history,
+move just `.autopilot` to a private backup outside the campaign and clone the project again
+into `.autopilot` using the command above. Never merge an older copy into a public fork.
+Run `bash .autopilot/scripts/setup.sh --offline` and install the new
 requirements with `.venv/bin/python -m pip install -r .autopilot/requirements.txt`. Compare your
 campaign's AGENTS.md with [the method](templates/campaign/AGENTS.md) and bring over the new
 version, retaining any owner-specific instructions. Setup preserves a pre-existing method.
@@ -122,7 +130,7 @@ They cover the whole submission path, lost acknowledgements, workers racing for 
 human input across restarts, approved replies, attachment checks, handoff cleanup and offer stops.
 They never need your Gmail credentials, a model subscription or a real employer.
 
-See [design notes](DESIGN.md) for lessons from earlier campaigns. The detailed guides cover
+See the [design notes](DESIGN.md) and [contribution guide](CONTRIBUTING.md). The detailed guides cover
 [search](guides/search.md), [applying](guides/applying.md), [CVs](guides/cv.md),
 [forms](guides/forms.md), [browser handoffs](guides/browser.md) and [mail](guides/email.md).
 The project is [MIT licensed](LICENSE).
