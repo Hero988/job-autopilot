@@ -135,6 +135,8 @@ if [ -e .gitignore ]; then
   while IFS= read -r rule; do
     grep -Fxq -- "$rule" .gitignore || printf '\n%s\n' "$rule" >> .gitignore
   done < "$REPO/templates/campaign/gitignore"
+  # A later negation can override an existing wildcard in an older campaign.
+  [ "$(tail -n 1 .gitignore)" = '*' ] || printf '\n*\n' >> .gitignore
 else
   cp "$REPO/templates/campaign/gitignore" .gitignore
 fi

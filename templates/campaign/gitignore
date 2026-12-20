@@ -11,3 +11,6 @@ INBOX.md
 letters/
 .autopilot/
 questions.json
+# A campaign is private, including original uploads with arbitrary filenames.
+# Never stage it for publication. This does not untrack previously committed files.
+*

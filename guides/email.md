@@ -58,7 +58,9 @@ complete the offer steps in `AGENTS.md`. For an ambiguous possible offer, record
 first, notify the owner and run `campaign.py pause "possible offer"`. A paused supervisor stops.
 Explain that the owner must explicitly resume if this turns out to be a false alarm.
 
-For configured phone notifications, send only a generic alert, never links, names or secrets.
+Only send a phone notification if the owner enabled it. For ntfy, the owner can store their
+private topic in `~/.config/job-autopilot/ntfy-topic` and subscribe on their phone. Send only
+a generic alert, never links, names or secrets.
 
 ```bash
 [ -s ~/.config/job-autopilot/ntfy-topic ] && curl -fsS -o /dev/null -d "Job agent needs you. See chat." "https://ntfy.sh/$(cat ~/.config/job-autopilot/ntfy-topic)"

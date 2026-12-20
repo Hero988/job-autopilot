@@ -79,6 +79,20 @@ class CampaignTests(Campaign, unittest.TestCase):
         self.cli("campaign", "sync")
         self.assertEqual(self.cli("campaign", "brief")["review_waiting"], ["A1"])
 
+    def test_campaign_files_stay_private_on_setup_and_upgrade(self):
+        subprocess.run(["git", "init", "-q"], cwd=self.folder, env=self.env, check=True)
+        for name in ("personal notes.md", "search.json", "mail.env", "next-steps/interview.txt",
+                     "work/receipt.png", "secrets/accounts.json", "other upload.docx"):
+            (self.folder / name).touch()
+        for upgrade in (False, True):
+            if upgrade:
+                (self.folder / ".gitignore").write_text("*\n!.env\n!PROFILE.md\n")
+                self.setup()
+            visible = subprocess.check_output(
+                ["git", "ls-files", "--others", "--exclude-standard"],
+                cwd=self.folder, env=self.env, text=True)
+            self.assertEqual(visible, "")
+
     def test_setup_idempotent_pause_and_resume(self):
         self.assertEqual(self.cli("campaign", "brief")["status"], "SETUP")
         self.cli("campaign", "start")
